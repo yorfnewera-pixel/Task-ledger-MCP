@@ -256,6 +256,63 @@ class Ledger:
         if not db.execute('SELECT 1 FROM topics WHERE project=? AND id=?', (project, topic)).fetchone():
             raise ValueError('Тема проекта не найдена')
 
+    def list_topic_tasks(self, project, topic, cursor=0, limit=60):
+        project = self.resolve_project(project)
+        if cursor < 0 or limit <= 0:
+            raise ValueError('Некорректный курсор или размер страницы')
+        with self.connect() as db:
+            db.execute('BEGIN')
+            self._check_topic(db, project, topic)
+            root = db.execute('SELECT root FROM projects WHERE id=?', (project,)).fetchone()['root']
+            where = '''t.project=? AND (EXISTS (SELECT 1 FROM task_topics x WHERE x.project=t.project AND x.task=t.id AND x.topic=?) OR EXISTS (SELECT 1 FROM submission_topics x WHERE x.project=t.project AND x.task=t.id AND x.topic=?))'''
+            params = (project, topic, topic)
+            total = db.execute(f'SELECT COUNT(*) FROM tasks t WHERE {where}', params).fetchone()[0]
+            rows = db.execute(f'''SELECT t.id, (SELECT a.brief FROM assignments a WHERE a.project=t.project AND a.task=t.id ORDER BY a.id DESC LIMIT 1) AS brief FROM tasks t WHERE {where} ORDER BY t.rowid LIMIT ? OFFSET ?''', (*params, limit, cursor)).fetchall()
+            tasks = []
+            for row in rows:
+                brief = ' '.join((row['brief'] or '').split())
+                tasks.append({'id': row['id'], 'brief': brief[:125] + ('…' if len(brief) > 125 else '')})
+            return {'root': root, 'topic': topic, 'total': total, 'tasks': tasks, 'next_cursor': cursor + len(rows) if cursor + len(rows) < total else None}
+
+    def get_task_card(self, project, task, topic=None, version=None, cursor=0, limit=None):
+        project = self.resolve_project(project)
+        task = str(task).removeprefix('task:')
+        if cursor < 0 or (limit is not None and limit <= 0):
+            raise ValueError('Некорректный курсор или размер части')
+        with self.connect() as db:
+            db.execute('BEGIN')
+            if topic is not None:
+                self._check_topic(db, project, topic)
+            root = db.execute('SELECT root FROM projects WHERE id=?', (project,)).fetchone()['root']
+            if not db.execute('SELECT 1 FROM tasks WHERE project=? AND id=?', (project, task)).fetchone():
+                raise ValueError('Задача не найдена')
+            if version is not None:
+                selected = db.execute('SELECT version FROM submissions WHERE project=? AND task=? AND version=?', (project, task, version)).fetchone()
+                if not selected:
+                    raise ValueError('Указанная версия результата не найдена')
+            elif topic is not None:
+                selected = db.execute('SELECT version FROM submission_topics WHERE project=? AND task=? AND topic=? ORDER BY version DESC LIMIT 1', (project, task, topic)).fetchone()
+            else:
+                selected = db.execute('SELECT version FROM submissions WHERE project=? AND task=? ORDER BY version DESC LIMIT 1', (project, task)).fetchone()
+            selected_version = selected['version'] if selected else None
+            if selected:
+                result = db.execute('SELECT summary,limitations,evidence FROM submissions WHERE project=? AND task=? AND version=?', (project, task, selected_version)).fetchone()
+                lines = [f"Результат: {result['summary']}", f"Ограничения: {result['limitations']}"]
+                lines.extend(f'Подтверждение: {item}' for item in json.loads(result['evidence']))
+                review = db.execute('SELECT verdict,summary,evidence FROM reviews WHERE project=? AND task=? AND version=? ORDER BY id DESC LIMIT 1', (project, task, selected_version)).fetchone()
+                if review:
+                    lines.append(f"Проверка: {review['verdict']} — {review['summary']}")
+                    lines.extend(f'Подтверждение проверки: {item}' for item in json.loads(review['evidence']))
+            else:
+                exists = db.execute('SELECT 1 FROM submissions WHERE project=? AND task=? LIMIT 1', (project, task)).fetchone()
+                lines = ['В этой теме результат не зарегистрирован' if topic is not None and exists else 'Результат не зарегистрирован']
+                assignment = db.execute('SELECT brief,criterion FROM assignments WHERE project=? AND task=? ORDER BY id DESC LIMIT 1', (project, task)).fetchone()
+                if assignment:
+                    lines.extend([f"Поручение: {assignment['brief']}", f"Условие завершения: {assignment['criterion']}"])
+            content = '\n'.join(lines)
+            end = len(content) if limit is None else min(len(content), cursor + limit)
+            return {'root': root, 'task': f'task:{task}', 'topic': topic, 'version': selected_version, 'content': content[cursor:end], 'next_cursor': end if end < len(content) else None}
+
     def list_topics(self, project):
         project = self.resolve_project(project)
         with self.connect() as db:

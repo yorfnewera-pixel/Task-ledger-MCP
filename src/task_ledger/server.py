@@ -58,7 +58,10 @@ def register_step(project: str, step: str, title: str, anchor: str = '', parent_
 
 @server.tool(structured_output=False)
 def get_context(project: str, topic: str | None = None) -> str:
-    """Получить полное состояние проекта или записи одной темы; тема передаётся каждым чатом явно.
+    """Получить полное состояние для сверки, открытых вопросов и противоречий.
+
+    Для обычного вопроса начните с get_task_card, list_topic_tasks или list_topics.
+    Тема передаётся каждым чатом явно.
 
     При выполнении или проверке задачи, для которой нужен код, возьми абсолютный путь из строки
     «Каталог проекта:» в начале ответа. Перед поиском вызови Serena activate_project один раз на
@@ -78,8 +81,24 @@ def get_context(project: str, topic: str | None = None) -> str:
 
 @server.tool()
 def list_topics(project: str) -> str:
-    """Получить карту тем проекта с описаниями."""
+    """Получить карту тем проекта; начните с неё, если известен только проект."""
     return encode(ledger(project).list_topics(project))
+
+
+@server.tool()
+def list_topic_tasks(project: str, topic: str, cursor: int = 0, limit: int = 60) -> str:
+    """Оглавление задач темы: выберите задачу и откройте get_task_card с той же темой."""
+    return encode(ledger(project).list_topic_tasks(project, topic, cursor, limit))
+
+
+@server.tool()
+def get_task_card(project: str, task: str, topic: str | None = None, version: int | None = None, cursor: int = 0, limit: int | None = None) -> str:
+    """Прочитать сохранённый результат задачи и последнюю проверку выбранной версии.
+
+    Для тематического запроса передайте topic; продолжайте длинную карточку через next_cursor.
+    Для истории используйте get_detail(project, 'task:ID'). Каталог проекта подходит для активации Serena.
+    """
+    return encode(ledger(project).get_task_card(project, task, topic, version, cursor, limit))
 
 
 @server.tool()

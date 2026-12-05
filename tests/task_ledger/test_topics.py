@@ -117,3 +117,67 @@ def test_topic_reads_leave_markdown_and_ledger_unchanged(tmp_path):
     assert b'task-ledger:current-step' in before
     with ledger.connect() as db:
         assert db.execute('SELECT COUNT(*) FROM operations').fetchone()[0] == changes
+
+def test_compact_topic_tasks_and_version_cards(tmp_path):
+    ledger = Ledger(tmp_path / 'compact.db')
+    ledger.register_project('p', str(tmp_path), 'plan.md')
+    ledger.register_step('p', 's', 'Шаг')
+    for topic in ('a', 'b', 'empty'):
+        ledger.save_topic('p', topic, topic, 'description')
+    ledger.assign('p', '', 's', 'длинное\n' + 'я' * 140, 'готово', 'a1', '1', topic='a')
+    ledger.assign('p', '', 's', 'без результата', 'критерий', 'a2', '2', topic='a')
+    ledger.submit('p', '1', 'первая', 'ограничение', ['первое', 'последнее'], 's1', affected_topics={'b': 'связано'})
+    ledger.review('p', '1', 1, 'pass', 'проверено', ['проверка'], 'r1')
+    ledger.submit('p', '1', 'вторая', '', [], 's2')
+    empty = ledger.list_topic_tasks('p', 'empty')
+    assert empty['total'] == 0
+    first = ledger.list_topic_tasks('p', 'a', 0, 1)
+    assert first['total'] == 2 and first['next_cursor'] == 1
+    assert first['tasks'][0]['id'] == '1' and first['tasks'][0]['brief'].endswith('…')
+    assert '\n' not in first['tasks'][0]['brief']
+    assert ledger.list_topic_tasks('p', 'a', 1, 1)['tasks'][0]['id'] == '2'
+    card = ledger.get_task_card('p', '1', topic='b')
+    assert card['version'] == 1 and 'первая' in card['content'] and 'проверено' in card['content']
+    assert ledger.get_task_card('p', '1')['version'] == 2
+    assert ledger.get_task_card('p', '1', version=1)['version'] == 1
+    assert 'Результат не зарегистрирован' in ledger.get_task_card('p', '2')['content']
+    assert 'В этой теме результат не зарегистрирован' in ledger.get_task_card('p', '1', topic='empty')['content']
+    with pytest.raises(ValueError, match='верси'):
+        ledger.get_task_card('p', '1', version=9)
+    parts, cursor = [], 0
+    while cursor is not None:
+        part = ledger.get_task_card('p', '1', topic='b', cursor=cursor, limit=20)
+        parts.append(part['content'])
+        cursor = part['next_cursor']
+    assert 'последнее' in ''.join(parts)
+
+
+def test_compact_public_mcp(tmp_path):
+    path = tmp_path / 'public.db'
+    store = Ledger(path)
+    store.register_project('p', str(tmp_path), 'plan.md')
+    store.register_step('p', 's', 'Шаг')
+    store.save_topic('p', 'a', 'Тема', 'Описание')
+    store.assign('p', '', 's', 'Задача', 'Готово', 'a1', '1', topic='a')
+    store.submit('p', '1', 'Итог', 'Ограничение', ['x' * 200, 'последнее подтверждение'], 's1')
+
+    async def run():
+        import json
+        env = dict(os.environ, TASK_LEDGER_DB=str(path), PYTHONPATH=os.path.abspath('src'))
+        params = StdioServerParameters(command=sys.executable, args=['-m', 'task_ledger.server'], env=env)
+        async with Client(params) as client:
+            names = {tool.name for tool in (await client.list_tools()).tools}
+            assert {'list_topic_tasks', 'get_task_card'} <= names
+            result = await client.call_tool('list_topic_tasks', {'project': 'p', 'topic': 'a', 'limit': 1})
+            assert not result.is_error and 'Задача' in str(result)
+            pieces, cursor = [], 0
+            while cursor is not None:
+                result = await client.call_tool('get_task_card', {'project': 'p', 'task': '1', 'topic': 'a', 'version': 1, 'cursor': cursor, 'limit': 30})
+                assert not result.is_error
+                data = json.loads(result.content[0].text)
+                pieces.append(data['content'])
+                cursor = data['next_cursor']
+            assert 'последнее подтверждение' in ''.join(pieces)
+            assert 'Ограничение' in str(await client.call_tool('get_context', {'project': 'p', 'topic': 'a'}))
+            assert 'последнее подтверждение' in str(await client.call_tool('get_detail', {'project': 'p', 'ref': 'task:1'}))
+    asyncio.run(run())
