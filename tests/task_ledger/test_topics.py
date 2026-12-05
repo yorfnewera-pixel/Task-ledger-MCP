@@ -159,7 +159,11 @@ def test_compact_public_mcp(tmp_path):
     store.register_step('p', 's', 'Шаг')
     store.save_topic('p', 'a', 'Тема', 'Описание')
     store.assign('p', '', 's', 'Задача', 'Готово', 'a1', '1', topic='a')
+    store.assign('p', '', 's', 'Посторонняя', 'Готово', 'a2', '2', topic='a')
+    store.save_topic('p', 'b', 'Другая тема', 'Описание')
+    store.assign('p', '', 's', 'Совсем иное название', 'Готово', 'a3', '3', topic='b')
     store.submit('p', '1', 'Итог', 'Ограничение', ['x' * 200, 'последнее подтверждение'], 's1')
+    store.submit('p', '3', 'Уточнение', '', [], 's3')
 
     async def run():
         import json
@@ -170,6 +174,25 @@ def test_compact_public_mcp(tmp_path):
             assert {'list_topic_tasks', 'get_task_card'} <= names
             result = await client.call_tool('list_topic_tasks', {'project': 'p', 'topic': 'a', 'limit': 1})
             assert not result.is_error and 'Задача' in str(result)
+            assert len(result.content) == 1 and result.structured_content is None
+            page = json.loads(result.content[0].text)
+            assert page['tasks'][0]['id'] == '1' and page['next_cursor'] == 1
+            page2 = await client.call_tool('list_topic_tasks', {'project': 'p', 'topic': 'a', 'cursor': page['next_cursor'], 'limit': 1})
+            assert json.loads(page2.content[0].text)['tasks'][0]['id'] == '2'
+            args = dict(project='p', earlier_task='1', earlier_version=1, later_task='3', later_version=1, explanation='Вывод ограничен', request_id='link')
+            assert not (await client.call_tool('link_results', args)).is_error
+            assert not (await client.call_tool('link_results', args)).is_error
+            assert not (await client.call_tool('link_results', dict(args, request_id='link-again'))).is_error
+            assert (await client.call_tool('link_results', dict(args, request_id='conflict', explanation='Другое'))).is_error
+            assert (await client.call_tool('link_results', dict(args, request_id='empty', explanation='  '))).is_error
+            assert (await client.call_tool('link_results', dict(args, request_id='missing', later_version=9))).is_error
+            assert (await client.call_tool('link_results', dict(args, request_id='self', later_task='1'))).is_error
+            assert (await client.call_tool('link_results', dict(args, explanation='Другое'))).is_error
+            store.submit('p', '3', 'Новый результат', '', [], 's4')
+            later = await client.call_tool('get_task_card', {'project': 'p', 'task': '3', 'version': 1})
+            assert 'Уточняет задачу 1, версия 1: Вывод ограничен' in json.loads(later.content[0].text)['content']
+            unrelated = await client.call_tool('get_task_card', {'project': 'p', 'task': '2', 'topic': 'a'})
+            assert 'Уточн' not in json.loads(unrelated.content[0].text)['content']
             pieces, cursor = [], 0
             while cursor is not None:
                 result = await client.call_tool('get_task_card', {'project': 'p', 'task': '1', 'topic': 'a', 'version': 1, 'cursor': cursor, 'limit': 30})
@@ -178,6 +201,9 @@ def test_compact_public_mcp(tmp_path):
                 pieces.append(data['content'])
                 cursor = data['next_cursor']
             assert 'последнее подтверждение' in ''.join(pieces)
+            assert 'Уточнено в задаче 3, версия 1: Вывод ограничен' in ''.join(pieces)
+            with store.connect() as db:
+                assert db.execute('SELECT COUNT(*) FROM result_links').fetchone()[0] == 1
             assert 'Ограничение' in str(await client.call_tool('get_context', {'project': 'p', 'topic': 'a'}))
             assert 'последнее подтверждение' in str(await client.call_tool('get_detail', {'project': 'p', 'ref': 'task:1'}))
     asyncio.run(run())

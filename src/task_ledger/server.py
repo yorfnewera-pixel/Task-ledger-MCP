@@ -85,7 +85,7 @@ def list_topics(project: str) -> str:
     return encode(ledger(project).list_topics(project))
 
 
-@server.tool()
+@server.tool(structured_output=False)
 def list_topic_tasks(project: str, topic: str, cursor: int = 0, limit: int = 60) -> str:
     """Оглавление задач темы: выберите задачу и откройте get_task_card с той же темой."""
     return encode(ledger(project).list_topic_tasks(project, topic, cursor, limit))
@@ -96,6 +96,7 @@ def get_task_card(project: str, task: str, topic: str | None = None, version: in
     """Прочитать сохранённый результат задачи и последнюю проверку выбранной версии.
 
     Для тематического запроса передайте topic; продолжайте длинную карточку через next_cursor.
+    Связанную карточку открывайте по точным task и version; для перехода между темами не передавайте topic.
     Для истории используйте get_detail(project, 'task:ID'). Каталог проекта подходит для активации Serena.
     """
     return encode(ledger(project).get_task_card(project, task, topic, version, cursor, limit))
@@ -109,8 +110,14 @@ def set_task(project: str, step: str, brief: str, criterion: str, request_id: st
 
 @server.tool()
 def submit(project: str, task: str, summary: str, limitations: str, evidence: list[str], request_id: str, topic: str | None = None, affected_topics: dict[str, str] | None = None) -> str:
-    """Сохранить версию результата. Основная topic наследуется от задачи; affected_topics содержит ID и пояснения дополнительных тем."""
+    """Сохранить версию результата. Основная topic наследуется от задачи; affected_topics содержит ID и пояснения дополнительных тем. Если известен существенно уточняемый результат, отдельно вызовите link_results с точными версиями и пояснением."""
     return encode(ledger(project).submit(project, task, summary, limitations, evidence, request_id, topic, affected_topics))
+
+
+@server.tool()
+def link_results(project: str, earlier_task: str, earlier_version: int, later_task: str, later_version: int, explanation: str, request_id: str) -> str:
+    """Связать точные версии результатов, если поздняя работа существенно уточняет, ограничивает или пересматривает прежний вывод."""
+    return encode(ledger(project).link_results(project, earlier_task, earlier_version, later_task, later_version, explanation, request_id))
 
 
 @server.tool()

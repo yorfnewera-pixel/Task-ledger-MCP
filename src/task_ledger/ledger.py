@@ -23,6 +23,8 @@ class Ledger:
                 CREATE TABLE IF NOT EXISTS tasks(project TEXT NOT NULL, id TEXT NOT NULL, step TEXT NOT NULL, PRIMARY KEY(project,id), FOREIGN KEY(project,step) REFERENCES steps(project,id));
                 CREATE TABLE IF NOT EXISTS assignments(id INTEGER PRIMARY KEY, project TEXT NOT NULL, task TEXT NOT NULL, role TEXT NOT NULL, brief TEXT NOT NULL, criterion TEXT NOT NULL, version INTEGER, FOREIGN KEY(project,task) REFERENCES tasks(project,id));
                 CREATE TABLE IF NOT EXISTS submissions(project TEXT NOT NULL, task TEXT NOT NULL, version INTEGER NOT NULL, summary TEXT NOT NULL, limitations TEXT NOT NULL, evidence TEXT NOT NULL, PRIMARY KEY(project,task,version), FOREIGN KEY(project,task) REFERENCES tasks(project,id));
+                CREATE TABLE IF NOT EXISTS result_links(project TEXT NOT NULL, earlier_task TEXT NOT NULL, earlier_version INTEGER NOT NULL, later_task TEXT NOT NULL, later_version INTEGER NOT NULL, explanation TEXT NOT NULL, PRIMARY KEY(project,earlier_task,earlier_version,later_task,later_version), FOREIGN KEY(project,earlier_task,earlier_version) REFERENCES submissions(project,task,version), FOREIGN KEY(project,later_task,later_version) REFERENCES submissions(project,task,version));
+                CREATE INDEX IF NOT EXISTS result_links_later ON result_links(project,later_task,later_version);
                 CREATE TABLE IF NOT EXISTS reviews(id INTEGER PRIMARY KEY, project TEXT NOT NULL, task TEXT NOT NULL, version INTEGER NOT NULL, verdict TEXT NOT NULL, summary TEXT NOT NULL, evidence TEXT NOT NULL, FOREIGN KEY(project,task,version) REFERENCES submissions(project,task,version));
                 CREATE TABLE IF NOT EXISTS operations(project TEXT NOT NULL, request_id TEXT NOT NULL, payload TEXT NOT NULL, result TEXT NOT NULL, PRIMARY KEY(project,request_id));
                 CREATE TABLE IF NOT EXISTS notes(project TEXT NOT NULL, id TEXT NOT NULL, title TEXT NOT NULL, body TEXT NOT NULL, status TEXT NOT NULL, PRIMARY KEY(project,id), FOREIGN KEY(project) REFERENCES projects(id));
@@ -211,6 +213,27 @@ class Ledger:
         payload = ['submit', task, summary, limitations, evidence]
         return self._write(project, request_id, payload if topic is None and not affected_topics else payload + [topic, affected_topics or {}], write)
 
+    def link_results(self, project, earlier_task, earlier_version, later_task, later_version, explanation, request_id):
+        project = self.resolve_project(project)
+        earlier_task = str(earlier_task).removeprefix('task:')
+        later_task = str(later_task).removeprefix('task:')
+        if not isinstance(explanation, str) or not explanation.strip():
+            raise ValueError('Требуется непустое пояснение')
+        if (earlier_task, earlier_version) == (later_task, later_version):
+            raise ValueError('Нельзя связать версию с самой собой')
+        def write(db):
+            for task, version in ((earlier_task, earlier_version), (later_task, later_version)):
+                if not db.execute('SELECT 1 FROM submissions WHERE project=? AND task=? AND version=?', (project, task, version)).fetchone():
+                    raise ValueError('Версия результата не найдена')
+            key = (project, earlier_task, earlier_version, later_task, later_version)
+            old = db.execute('SELECT explanation FROM result_links WHERE project=? AND earlier_task=? AND earlier_version=? AND later_task=? AND later_version=?', key).fetchone()
+            if old and old['explanation'] != explanation:
+                raise ValueError('Связь уже существует с другим пояснением')
+            if not old:
+                db.execute('INSERT INTO result_links VALUES(?,?,?,?,?,?)', (*key, explanation))
+            return {'earlier_task': earlier_task, 'earlier_version': earlier_version, 'later_task': later_task, 'later_version': later_version, 'explanation': explanation}
+        return self._write(project, request_id, ['link_results', earlier_task, earlier_version, later_task, later_version, explanation], write)
+
     def review(self, project, task, version, verdict, summary, evidence, request_id):
         project = self.resolve_project(project)
         def write(db):
@@ -298,6 +321,10 @@ class Ledger:
             if selected:
                 result = db.execute('SELECT summary,limitations,evidence FROM submissions WHERE project=? AND task=? AND version=?', (project, task, selected_version)).fetchone()
                 lines = [f"Результат: {result['summary']}", f"Ограничения: {result['limitations']}"]
+                for link in db.execute('SELECT later_task,later_version,explanation FROM result_links WHERE project=? AND earlier_task=? AND earlier_version=? ORDER BY rowid', (project, task, selected_version)):
+                    lines.append(f"Уточнено в задаче {link['later_task']}, версия {link['later_version']}: {link['explanation']}")
+                for link in db.execute('SELECT earlier_task,earlier_version,explanation FROM result_links WHERE project=? AND later_task=? AND later_version=? ORDER BY rowid', (project, task, selected_version)):
+                    lines.append(f"Уточняет задачу {link['earlier_task']}, версия {link['earlier_version']}: {link['explanation']}")
                 lines.extend(f'Подтверждение: {item}' for item in json.loads(result['evidence']))
                 review = db.execute('SELECT verdict,summary,evidence FROM reviews WHERE project=? AND task=? AND version=? ORDER BY id DESC LIMIT 1', (project, task, selected_version)).fetchone()
                 if review:
