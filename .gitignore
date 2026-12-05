@@ -1,0 +1,17 @@
+.venv/
+.task_ledger/
+__pycache__/
+.pytest_cache/
+*.py[cod]
+/.playwright-mcp/
+/.serena/
+/docs/
+/scripts/
+/План Task_Ledger_MCP.txt
+/tests/task_ledger/test_import.py
+/tests/task_ledger/test_migration_preview.py
+/tests/task_ledger/test_nested_plan.py
+/tests/task_ledger/test_project_names.py
+/build/
+/dist/
+*.egg-info/

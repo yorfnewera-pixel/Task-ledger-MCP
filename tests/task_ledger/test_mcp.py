@@ -1,0 +1,140 @@
+import asyncio
+import json
+import os
+import sys
+
+from mcp import Client, StdioServerParameters
+from mcp.types import CallToolResult, TextContent
+
+from task_ledger.ledger import Ledger
+
+
+def result_text(result: CallToolResult) -> str:
+    assert not result.is_error
+    content, = result.content
+    assert isinstance(content, TextContent)
+    return content.text
+
+
+def test_stdio_round_trip(tmp_path):
+    async def run():
+        root = tmp_path / 'проект с пробелами'
+        root.mkdir()
+        db_path = root / '.task_ledger' / 'ledger.sqlite3'
+        env = dict(os.environ, TASK_LEDGER_REGISTRY=str(tmp_path / 'registry.sqlite3'), PYTHONPATH=os.path.abspath('src'))
+        env.pop('TASK_LEDGER_DB', None)
+        params = StdioServerParameters(command=sys.executable, args=['-m', 'task_ledger.server'], env=env)
+        async with Client(params) as client:
+            names = {tool.name for tool in (await client.list_tools()).tools}
+            assert 'set_task' in names and 'assign' not in names and 'review' not in names
+            result = await client.call_tool('register_project', {'project': 'test', 'root': str(root), 'plan': 'plan.md'})
+            assert not result.is_error
+            result = await client.call_tool('get_context', {'project': 'test'})
+            assert result_text(result).splitlines()[0] == f'Каталог проекта: {root}'
+            Ledger(db_path).save_topic('test', 'code', 'Код', 'Поиск по коду')
+            await client.call_tool('register_step', {'project': 'test', 'step': 's', 'title': 'шаг'})
+            child = await client.call_tool('register_step', {'project': 'test', 'step': 'nested', 'title': 'подпункт', 'anchor': 'раздел', 'parent_step': 's', 'plan_path': 'подплан.md', 'item_text': 'Нужный пункт'})
+            assert not child.is_error
+            await client.call_tool('set_task', {'project': 'test', 'step': 's', 'brief': 'сделать', 'criterion': 'готово', 'request_id': 'a', 'task': '1', 'topic': 'code'})
+            result = await client.call_tool('submit', {'project': 'test', 'task': '1', 'summary': 'готово' * 2000, 'limitations': '', 'evidence': [], 'request_id': 'b'})
+            assert not result.is_error
+        async with Client(params) as client:
+            for args in ({'project': 'test'}, {'project': 'test', 'topic': 'code'}):
+                result = await client.call_tool('get_context', args)
+                assert result.structured_content is None
+                context = result_text(result)
+                assert context.splitlines()[0] == f'Каталог проекта: {root}'
+                assert 'v1' in context
+                assert 'готово' * 2000 in context
+            result = await client.call_tool('get_detail', {'project': 'test', 'ref': 'task:1'})
+            full = json.loads(result_text(result))
+            assert full['next_cursor'] is None
+            assert json.loads(full['fragment'])['submissions'][0]['summary'] == 'готово' * 2000
+            result = await client.call_tool('get_detail', {'project': 'test', 'ref': 'task:1', 'limit': 500})
+            record = ''
+            while True:
+                page = json.loads(result_text(result))
+                record += page['fragment']
+                if page['next_cursor'] is None:
+                    break
+                result = await client.call_tool('get_detail', {'project': 'test', 'ref': 'task:1', 'cursor': page['next_cursor'], 'limit': 500})
+                assert not result.is_error
+            assert json.loads(record)['submissions'][0]['summary'] == 'готово' * 2000
+    asyncio.run(run())
+
+
+def test_materials_stdio_search_and_read(tmp_path):
+    db_path = tmp_path / 'ledger.sqlite3'
+    root = tmp_path / 'проект с пробелами'
+    root.mkdir()
+    sibling = tmp_path / 'other'
+    sibling.mkdir()
+    (sibling / 'plan.md').write_text('Сигнал другого проекта', encoding='utf-8')
+    (root / 'unregistered.md').write_text('Сигнал без регистрации', encoding='utf-8')
+    (root / '01-план.md').write_text('# Сигнал главного плана\n', encoding='utf-8')
+    (root / '02-подплан.md').write_text('# Сигнал подплана\n', encoding='utf-8')
+    (root / '03-статья.tex').write_text('Сигнал статьи из другой темы\n', encoding='utf-8')
+    (root / 'article.pdf').write_bytes(b'%PDF-1.7\nASCII probe\n')
+    ledger = Ledger(db_path)
+    ledger.register_project('demo-project', str(root), '01-план.md')
+    ledger.register_project('other', str(sibling), 'plan.md')
+    ledger.register_step('demo-project', 'b', 'Подплан', plan_path='02-подплан.md')
+    ledger.save_topic('demo-project', 'reference', 'Справка', 'Материалы')
+    ledger.save_topic('demo-project', 'implementation', 'Обучение', 'Задачи')
+    ledger.set_material_topic('demo-project', 'reference')
+
+    def register(source, location, kind='file'):
+        ledger.link_source('demo-project', 'project:demo-project', source, source, kind, location, '§1', 'Материал', source)
+
+    register('paper', '03-статья.tex')
+    register('duplicate', './03-статья.tex')
+    register('missing', 'missing.md')
+    register('outside', '../other/plan.md')
+    register('pdf', 'article.pdf', 'pdf')
+    register('url', 'https://example.com/paper', 'url')
+
+    async def run():
+        env = dict(os.environ, TASK_LEDGER_DB=str(db_path), PYTHONPATH=os.path.abspath('src'))
+        params = StdioServerParameters(command=sys.executable, args=['-m', 'task_ledger.server'], env=env)
+        async with Client(params) as client:
+            topic = await client.call_tool('get_context', {'project': 'demo-project', 'topic': 'implementation'})
+            assert 'implementation' in result_text(topic)
+            search_args = {'project': 'demo-project', 'query': 'сИгНаЛ'}
+            first = json.loads(result_text(await client.call_tool('search_materials', search_args)))
+            assert [item['path'] for item in first['items']] == ['01-план.md', '02-подплан.md', '03-статья.tex']
+            assert first['next_cursor'] is None
+            assert {item['path'] for item in first['unavailable']} == {
+                'missing.md', '../other/plan.md', 'article.pdf', 'https://example.com/paper',
+            }
+            (root / '04-новый.md').write_text('Сигнал нового источника\n', encoding='utf-8')
+            register('new', '04-новый.md')
+            (root / '03-статья.tex').write_text('обновлённый текст\n', encoding='utf-8')
+            fresh = json.loads(result_text(await client.call_tool('search_materials', search_args)))
+            assert [item['path'] for item in fresh['items']] == ['01-план.md', '02-подплан.md', '04-новый.md']
+            for path in ('unregistered.md', '../other/plan.md', 'article.pdf'):
+                result = await client.call_tool('read_material', {'project': 'demo-project', 'path': path, 'start_line': 1})
+                assert result.is_error
+
+            lines = ['x' * 1024 + '\n'] * 1024
+            lines.extend(['x' * (65536 - 3) + 'МаРкЕр' + 'x' * 65536 + '\n'] + ['маркер\n'] * 5)
+            with (root / 'big.md').open('w', encoding='utf-8') as file:
+                file.writelines(lines)
+            assert (root / 'big.md').stat().st_size > 1_000_000
+            register('big', 'big.md')
+            query = {'project': 'demo-project', 'query': 'маркер'}
+            page = json.loads(result_text(await client.call_tool('search_materials', query)))
+            assert [item['line'] for item in page['items']] == list(range(1025, 1030))
+            assert 'маркер' in page['items'][0]['excerpt'].lower()
+            assert len(page['items'][0]['excerpt']) <= 240
+            next_page = json.loads(result_text(await client.call_tool('search_materials', {**query, 'cursor': page['next_cursor']})))
+            assert [item['line'] for item in next_page['items']] == [1030]
+            assert next_page['next_cursor'] is None
+            read_args = {'project': 'demo-project', 'path': 'big.md', 'start_line': 1025, 'line_count': 2}
+            chunk = json.loads(result_text(await client.call_tool('read_material', read_args)))
+            assert [item['line'] for item in chunk['items']] == [1025, 1026]
+            assert chunk['items'][0]['truncated']
+            assert chunk['items'][1]['text'] == 'маркер'
+            assert len(chunk['items'][0]['text']) <= 400
+            assert chunk['next_line'] == 1027
+
+    asyncio.run(run())

@@ -1,0 +1,223 @@
+import json
+import os
+import logging
+import sqlite3
+from pathlib import Path
+from typing import overload
+
+from mcp.server import MCPServer
+
+from .ledger import Ledger
+from .materials import read as read_project_material, search as search_project_materials
+from .storage import ProjectStore, registry_path
+
+
+server = MCPServer('task_ledger')
+
+
+@overload
+def ledger() -> Ledger | ProjectStore: ...
+
+
+@overload
+def ledger(project: str) -> Ledger: ...
+
+
+def ledger(project: str | None = None) -> Ledger | ProjectStore:
+    if path := os.environ.get('TASK_LEDGER_DB'):
+        path = Path(path)
+        path.parent.mkdir(parents=True, exist_ok=True)
+        return Ledger(path)
+    store = ProjectStore(registry_path())
+    return store if project is None else store.for_project(project)
+
+
+def encode(value):
+    return json.dumps(value, ensure_ascii=False)
+
+
+@server.tool()
+def list_projects() -> str:
+    """Получить имена зарегистрированных проектов и их каталоги."""
+    return encode(ledger().list_projects())
+
+
+@server.tool()
+def register_project(project: str, root: str, plan: str) -> str:
+    """Зарегистрировать проект и путь к его плану."""
+    ledger().register_project(project, root, plan)
+    return 'Проект зарегистрирован'
+
+
+@server.tool()
+def register_step(project: str, step: str, title: str, anchor: str = '', parent_step: str | None = None, plan_path: str = '', item_text: str = '') -> str:
+    """Зарегистрировать шаг: якорь раздела, родительский шаг, путь подплана и текст первой строки пункта."""
+    ledger(project).register_step(project, step, title, anchor, parent_step, plan_path, item_text)
+    return 'Шаг зарегистрирован'
+
+
+@server.tool(structured_output=False)
+def get_context(project: str, topic: str | None = None) -> str:
+    """Получить полное состояние проекта или записи одной темы; тема передаётся каждым чатом явно.
+
+    При выполнении или проверке задачи, для которой нужен код, возьми абсолютный путь из строки
+    «Каталог проекта:» в начале ответа. Перед поиском вызови Serena activate_project один раз на
+    задачу с этим путём: имена проектов в Serena могут совпадать. Используй find_symbol для поиска
+    определений и find_referencing_symbols для поиска вызовов и других ссылок.
+    Если Serena недоступна, активация не удалась или язык файла не поддерживается, используй rg
+    в этом же каталоге и сообщи об ограничении. Если путь отсутствует, не является абсолютным
+    или каталог недоступен, сообщи об этом и не подставляй текущую папку.
+    Если для задачи нужны материалы, ищи по содержимому через search_materials и читай нужные
+    строки через read_material. Эти инструменты охватывают главный план, подпланы и все
+    зарегистрированные источники проекта независимо от текущей темы. Для адресного поиска через
+    Serena передавай найденный относительный путь в активном проекте. Обычный просмотр или
+    сохранение плана не запускает поиск.
+    """
+    return ledger(project).get_context(project, topic=topic, include_root=True)
+
+
+@server.tool()
+def list_topics(project: str) -> str:
+    """Получить карту тем проекта с описаниями."""
+    return encode(ledger(project).list_topics(project))
+
+
+@server.tool()
+def set_task(project: str, step: str, brief: str, criterion: str, request_id: str, task: str | None = None, topic: str | None = None) -> str:
+    """Записать согласованную задачу или уточнить её описание и условие завершения."""
+    return encode(ledger(project).assign(project, '', step, brief, criterion, request_id, task, topic=topic))
+
+
+@server.tool()
+def submit(project: str, task: str, summary: str, limitations: str, evidence: list[str], request_id: str, topic: str | None = None, affected_topics: dict[str, str] | None = None) -> str:
+    """Сохранить версию результата. Основная topic наследуется от задачи; affected_topics содержит ID и пояснения дополнительных тем."""
+    return encode(ledger(project).submit(project, task, summary, limitations, evidence, request_id, topic, affected_topics))
+
+
+@server.tool()
+def configure_markdown(project: str, summary: str) -> str:
+    """Включить обновление плана и новой генерируемой сводки внутри каталога проекта."""
+    from .projection import configure_projection, reconcile
+    instance = ledger(project)
+    project = instance.resolve_project(project)
+    configure_projection(instance, project, summary)
+    reconcile(instance, project)
+    return 'Отображения настроены'
+
+
+@server.tool()
+def restore_markdown(project: str) -> str:
+    """Восстановить настроенные отображения по данным журнала."""
+    from .projection import reconcile
+    instance = ledger(project)
+    reconcile(instance, instance.resolve_project(project))
+    return 'Отображения восстановлены'
+
+
+@server.tool()
+def disable_markdown(project: str) -> str:
+    """Отключить обновление отображений, не удаляя существующие файлы."""
+    from .projection import disable_projection
+    instance = ledger(project)
+    disable_projection(instance, instance.resolve_project(project))
+    return 'Обновление отображений отключено'
+
+
+@server.tool()
+def set_note(project: str, note: str, title: str, body: str, status: str, request_id: str, topic: str | None = None) -> str:
+    """Зафиксировать открытую или закрытую ветку проекта."""
+    return encode(ledger(project).set_note(project, note, title, body, status, request_id, topic))
+
+
+@server.tool()
+def set_current_step(project: str, step: str, reason: str, request_id: str) -> str:
+    """Изменить текущий шаг по согласованной причине."""
+    return encode(ledger(project).set_current_step(project, step, reason, request_id))
+
+
+@server.tool()
+def link_source(project: str, target: str, source: str, locator: str, purpose: str, request_id: str, title: str = '', kind: str = '', location: str = '', revision: str = '', description: str = '', is_report: bool | None = None) -> str:
+    """Зарегистрировать источник и связать его конкретный раздел с объектом."""
+    return encode(ledger(project).link_source(project, target, source, title, kind, location, locator, purpose, request_id, revision, description, is_report))
+
+
+@server.tool()
+def update_source(project: str, source: str, title: str, description: str, request_id: str, is_report: bool | None = None) -> str:
+    """Обновить название и описание источника с переиндексацией."""
+    return encode(ledger(project).update_source(project, source, title, description, request_id, is_report))
+
+
+@server.tool()
+def update_link(project: str, link: int, locator: str, purpose: str, request_id: str) -> str:
+    """Обновить место и назначение связи с синхронной переиндексацией."""
+    return encode(ledger(project).update_link(project, link, locator, purpose, request_id))
+
+
+@server.tool()
+def list_sources(project: str, target: str, cursor: int = 0) -> str:
+    """Получить до пяти прямых связей объекта с источниками."""
+    return encode(ledger(project).list_sources(project, target, cursor))
+
+
+@server.tool()
+def search_sources(project: str, query: str, cursor: int = 0) -> str:
+    """Найти до пяти мест в каталоге источников по их описаниям. Для содержимого используй search_materials."""
+    return encode(ledger(project).search_sources(project, query, cursor))
+
+
+@server.tool()
+def search_materials(project: str, query: str, cursor: int = 0) -> str:
+    """Найти до пяти строк по фразе без учёта регистра в планах и зарегистрированных текстовых материалах всех тем.
+
+    Возвращает относительный путь, строку и короткий фрагмент. Для продолжения передай next_cursor
+    с тем же запросом. Для чтения диапазона используй read_material.
+    """
+    root, locations = ledger(project).material_paths(project)
+    return encode(search_project_materials(root, locations, query, cursor))
+
+
+@server.tool()
+def read_material(project: str, path: str, start_line: int, line_count: int = 20) -> str:
+    """Прочитать строки зарегистрированного материала по относительному пути. Нумерация с 1.
+
+    За один вызов можно прочитать до 50 строк, длинные строки возвращаются с пометкой об обрезке.
+    Если в файле есть продолжение, next_line указывает первую строку следующего диапазона.
+    """
+    root, locations = ledger(project).material_paths(project)
+    return encode(read_project_material(root, locations, path, start_line, line_count))
+
+
+@server.tool(structured_output=False)
+def get_detail(project: str, ref: str, cursor: int = 0, section_cursor: int = 0, limit: int | None = None) -> str:
+    """Прочитать запись целиком. Для больших данных limit задаёт размер части в символах,
+    cursor листает запись, section_cursor — раздел Markdown. next_cursor указывает продолжение.
+    """
+    if cursor < 0 or section_cursor < 0:
+        raise ValueError('Курсор не может быть отрицательным')
+    if limit is not None and limit <= 0:
+        raise ValueError('Размер части должен быть положительным')
+    record = encode(ledger(project).get_detail(project, ref, section_cursor, limit))
+    if cursor > len(record):
+        raise ValueError('Курсор находится за пределами записи')
+    end = len(record) if limit is None else min(cursor + limit, len(record))
+    return encode({'fragment': record[cursor:end], 'next_cursor': end if end < len(record) else None})
+
+
+def main():
+    from .projection import recover
+    from .migration_apply import recover_migrations
+    store = ledger()
+    names = [row['name'] for row in store.list_projects()] if isinstance(store, ProjectStore) else [None]
+    for name in names:
+        try:
+            instance = store.for_project(name) if isinstance(store, ProjectStore) and name is not None else store
+            for operation in (recover_migrations, recover):
+                for project, error in operation(instance).items():
+                    logging.error('Ошибка восстановления проекта %s: %s', project, error)
+        except (ValueError, OSError, sqlite3.Error):
+            logging.exception('Не удалось открыть журнал проекта %s', name)
+    server.run(transport='stdio')
+
+
+if __name__ == '__main__':
+    main()
