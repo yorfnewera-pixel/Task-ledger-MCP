@@ -24,7 +24,11 @@ def test_stdio_round_trip(tmp_path):
         env = dict(os.environ, TASK_LEDGER_REGISTRY=str(tmp_path / 'registry.sqlite3'), PYTHONPATH=os.path.abspath('src'))
         env.pop('TASK_LEDGER_DB', None)
         params = StdioServerParameters(command=sys.executable, args=['-m', 'task_ledger.server'], env=env)
-        async with Client(params) as client:
+        async with Client(params, mode='legacy') as client:
+            instructions = client.session.instructions
+            assert instructions and 'list_topics' in instructions
+            assert 'list_topic_tasks' in instructions and 'get_task_card' in instructions
+            assert 'list_sources' in instructions and 'project:<ID>' in instructions
             names = {tool.name for tool in (await client.list_tools()).tools}
             assert 'set_task' in names and 'assign' not in names and 'review' not in names
             result = await client.call_tool('register_project', {'project': 'test', 'root': str(root), 'plan': 'plan.md'})

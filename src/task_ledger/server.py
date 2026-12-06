@@ -12,7 +12,19 @@ from .materials import read as read_project_material, search as search_project_m
 from .storage import ProjectStore, registry_path
 
 
-server = MCPServer('task_ledger')
+server = MCPServer(
+    'task_ledger',
+    instructions=(
+        'Task Ledger хранит задачи, результаты и заметки зарегистрированных проектов. '
+        'Найди проект по рабочему каталогу или названию через list_projects. '
+        'Если пользователь назвал тему своими словами, сопоставь её с list_topics и используй точный ID. '
+        'Для чтения начни с list_topic_tasks или get_task_card, если задача уже известна. '
+        'Если соответствие неоднозначно, уточни тему перед записью. '
+        'Записывай по поручению пользователя или при сдаче порученной работы. '
+        'Если для поручения нужны соглашения конкретного проекта, ищи их через '
+        "list_sources с target='project:<ID>' или через search_sources."
+    ),
+)
 
 
 @overload
