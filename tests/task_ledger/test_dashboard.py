@@ -3,6 +3,40 @@ from task_ledger.ledger import Ledger
 import pytest
 
 
+def test_topic_plans_and_task_sources(tmp_path):
+    from task_ledger.materials import search, read
+
+    (tmp_path / 'project.md').write_text('# Общий план', encoding='utf-8')
+    (tmp_path / 'topic.txt').write_text('Содержимое плана', encoding='utf-8')
+    (tmp_path / 'other.md').write_text('# Другой план', encoding='utf-8')
+    ledger = Ledger(tmp_path / 'ledger.db')
+    ledger.register_project('p', str(tmp_path), 'project.md')
+    ledger.save_topic('p', 'buckets', 'Бакеты', 'Работа')
+    ledger.save_topic('p', 'research', 'Исследование', 'Поиск')
+    ledger.set_material_topic('p', 'buckets')
+    ledger.register_step('p', 's', 'Шаг')
+    ledger.assign('p', '', 's', 'Исследовать', 'Результат', 'a', task='task', topic='research')
+    ledger.link_source('p', 'task:task', 'plan', 'План', 'text', 'topic.txt', '', 'Источник', 'source')
+    assert ledger.get_topic_plan('p', 'research') is None
+    assert 'План темы' not in render_project(ledger, 'p', 'research')
+    ledger.set_topic_plan('p', 'research', 'topic.txt')
+    assert 'topic.txt' in render_project(ledger, 'p', 'research')
+    assert 'План проекта' in render_project(ledger, 'p', 'buckets')
+    assert '/material?' in render_project(ledger, 'p', 'research', task='task')
+    root, paths = ledger.material_paths('p')
+    assert sum(path == 'topic.txt' for path in paths) == 1
+    assert search(root, paths, 'Содержимое плана', 0)['items']
+    assert read(root, paths, 'topic.txt', 1, 1)
+    for path in ('../outside.txt', 'missing.txt', 'ledger.db'):
+        with pytest.raises(ValueError):
+            ledger.set_topic_plan('p', 'research', path)
+    ledger.set_topic_plan('p', 'research', 'other.md')
+    assert ledger.get_topic_plan('p', 'research') == 'other.md'
+    ledger.set_topic_plan('p', 'research', '')
+    assert ledger.get_topic_plan('p', 'research') is None
+    assert (tmp_path / 'other.md').is_file()
+
+
 def test_topic_links_to_run_with_all_versions_and_their_reviews(tmp_path):
     ledger = Ledger(tmp_path / 'ledger.db')
     (tmp_path / 'proof.md').write_text('Подтверждение', encoding='utf-8')

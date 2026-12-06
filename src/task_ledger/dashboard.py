@@ -129,6 +129,8 @@ def submit_form(ledger, route, values):
         ledger.save_topic(project, required('topic'), required('title'), required('description'))
     elif route == '/material-topic':
         ledger.set_material_topic(project, required('topic'))
+    elif route == '/topic-plan':
+        ledger.set_topic_plan(project, required('topic'), values.get('path', '').strip())
     elif route == '/topic-link':
         kind = required('kind')
         raw_version = values.get('version', '').strip()
@@ -188,10 +190,13 @@ def render_topic(ledger, db, project, public_id, topic, owner, project_row, task
             (project, task_id, topic),
         ).fetchall())
         detail = ledger.get_detail(project, f'task:{task_id}')
+        from .panel import source_label
+        sources = db.execute('SELECT s.* FROM links l JOIN sources s ON s.project=l.project AND s.id=l.source WHERE l.project=? AND l.target=? ORDER BY l.id', (project, f'task:{task_id}')).fetchall()
+        source_html = '<h2>Источники</h2><ul>' + ''.join('<li>' + source_label(project_row, source) + '</li>' for source in sources) + '</ul>' if sources else ''
         return (
             f'<nav aria-label="Расположение">{home} / <a href="{topic_url}">{e(item["title"])}</a></nav>'
             f'<h1>Прогон {e(task_id)}</h1><p>Шаг {e(detail["step"])}</p>'
-            + render_run(project, detail, explanations)
+            + render_run(project, detail, explanations) + source_html
         )
 
     runs = db.execute(membership + """
@@ -201,6 +206,10 @@ def render_topic(ledger, db, project, public_id, topic, owner, project_row, task
         GROUP BY t.id ORDER BY t.rowid
     """, (*scope, project))
     parts = [f'<p>{home}</p><h1>{e(item["title"])}</h1><p>{e(item["description"])}</p>']
+    topic_plan = db.execute('SELECT path FROM topic_plans WHERE project=? AND topic=?', (project, topic)).fetchone()
+    if topic_plan:
+        plan_url = '/topic-plan?project=' + quote(project, safe='') + '&topic=' + quote(topic, safe='')
+        parts.append(f'<section><h2>План темы</h2><a href="{e(plan_url)}">{e(topic_plan["path"])}</a></section>')
     if owner and owner['topic'] == topic:
         parts.append(render_materials(db, project_row))
     parts.append('<h2>Прогоны</h2><ul class="run-list">')
@@ -376,6 +385,19 @@ def make_handler(ledger):
                 except (OSError, UnicodeError, ValueError):
                     self.send_error(404)
                     return
+            elif urlsplit(self.path).path == '/topic-plan':
+                try:
+                    topic_id = query.get('topic', [''])[0]
+                    plan_path = instance.get_topic_plan(project, topic_id)
+                    if not plan_path:
+                        raise ValueError('План не найден')
+                    with instance.connect() as db:
+                        root = db.execute('SELECT root FROM projects WHERE id=?', (project,)).fetchone()['root']
+                    content = _within_root(Path(root).resolve(), plan_path).read_text(encoding='utf-8')
+                    body = f'<h1>План темы</h1><pre class="material">{e(content)}</pre>'
+                except (OSError, UnicodeError, ValueError, TypeError):
+                    self.send_error(404)
+                    return
             elif urlsplit(self.path).path == '/material':
                 source_id = query.get('source', [''])[0]
                 try:
@@ -383,7 +405,7 @@ def make_handler(ledger):
                         raise ValueError('Проект не найден')
                     with instance.connect() as db:
                         source = db.execute('SELECT s.*,p.root FROM sources s JOIN projects p ON p.id=s.project WHERE s.project=? AND s.id=?', (project, source_id)).fetchone()
-                    if not source or source['kind'].lower() not in ('markdown', 'md'):
+                    if not source or not (source['kind'].lower() in ('markdown', 'md') or (source['kind'].lower() == 'text' and Path(source['location']).suffix.lower() in ('.md', '.txt'))):
                         raise ValueError('Материал не найден')
                     path = _within_root(Path(source['root']).resolve(), source['location'])
                     content = path.read_text(encoding='utf-8')

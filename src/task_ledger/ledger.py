@@ -33,6 +33,10 @@ class Ledger:
                     project TEXT PRIMARY KEY, topic TEXT NOT NULL,
                     FOREIGN KEY(project,topic) REFERENCES topics(project,id)
                 );
+                CREATE TABLE IF NOT EXISTS topic_plans(
+                    project TEXT NOT NULL, topic TEXT NOT NULL, path TEXT NOT NULL,
+                    PRIMARY KEY(project,topic), FOREIGN KEY(project,topic) REFERENCES topics(project,id)
+                );
                 CREATE TABLE IF NOT EXISTS task_topics(project TEXT NOT NULL, task TEXT NOT NULL, topic TEXT NOT NULL, PRIMARY KEY(project,task), FOREIGN KEY(project,task) REFERENCES tasks(project,id), FOREIGN KEY(project,topic) REFERENCES topics(project,id));
                 CREATE TABLE IF NOT EXISTS note_topics(project TEXT NOT NULL, note TEXT NOT NULL, topic TEXT NOT NULL, PRIMARY KEY(project,note), FOREIGN KEY(project,note) REFERENCES notes(project,id), FOREIGN KEY(project,topic) REFERENCES topics(project,id));
                 CREATE TABLE IF NOT EXISTS submission_topics(project TEXT NOT NULL, task TEXT NOT NULL, version INTEGER NOT NULL, topic TEXT NOT NULL, primary_topic INTEGER NOT NULL, explanation TEXT NOT NULL, PRIMARY KEY(project,task,version,topic), FOREIGN KEY(project,task,version) REFERENCES submissions(project,task,version), FOREIGN KEY(project,topic) REFERENCES topics(project,id));
@@ -356,6 +360,30 @@ class Ledger:
             self._ensure_no_migration(db, project)
             db.execute('INSERT INTO topics VALUES(?,?,?,?) ON CONFLICT(project,id) DO UPDATE SET title=excluded.title,description=excluded.description', (project, topic, title, description))
 
+    def get_topic_plan(self, project, topic):
+        project = self.resolve_project(project)
+        with self.connect() as db:
+            self._check_topic(db, project, topic)
+            row = db.execute('SELECT path FROM topic_plans WHERE project=? AND topic=?', (project, topic)).fetchone()
+            return row['path'] if row else None
+
+    def set_topic_plan(self, project, topic, path):
+        from .projection import _within_root
+        project = self.resolve_project(project)
+        with self.connect() as db:
+            db.execute('BEGIN IMMEDIATE')
+            self._ensure_no_migration(db, project)
+            self._check_topic(db, project, topic)
+            if not path:
+                db.execute('DELETE FROM topic_plans WHERE project=? AND topic=?', (project, topic))
+                return
+            root = Path(db.execute('SELECT root FROM projects WHERE id=?', (project,)).fetchone()['root']).resolve()
+            plan = _within_root(root, path)
+            if plan.suffix.lower() not in ('.md', '.txt') or not plan.is_file():
+                raise ValueError('План должен быть существующим файлом .md или .txt')
+            relative = plan.relative_to(root).as_posix()
+            db.execute('INSERT INTO topic_plans VALUES(?,?,?) ON CONFLICT(project,topic) DO UPDATE SET path=excluded.path', (project, topic, relative))
+
     def set_material_topic(self, project, topic):
         project = self.resolve_project(project)
         with self.connect() as db:
@@ -528,7 +556,8 @@ class Ledger:
                 SELECT plan FROM projects WHERE id=? AND plan<>''
                 UNION SELECT plan_path FROM steps WHERE project=? AND plan_path<>''
                 UNION SELECT location FROM sources WHERE project=?
-            ''', (project, project, project)).fetchall()
+                UNION SELECT path FROM topic_plans WHERE project=?
+            ''', (project, project, project, project)).fetchall()
         return root.resolve(), [row[0] for row in locations]
 
     def search_sources(self, project, query, cursor=0):

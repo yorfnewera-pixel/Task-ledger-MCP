@@ -38,6 +38,14 @@ def test_stdio_round_trip(tmp_path):
             assert {'save_topic', 'set_material_topic', 'link_topic', 'set_project_plan', 'use_folder_name'} <= names
             result = await client.call_tool('save_topic', {'project': 'test', 'topic': 'code', 'title': 'Код', 'description': 'Поиск по коду'})
             assert not result.is_error
+            (root / 'план.txt').write_text('План исследования', encoding='utf-8')
+            assert {'get_topic_plan', 'set_topic_plan'} <= names
+            result = await client.call_tool('set_topic_plan', {'project': 'test', 'topic': 'code', 'path': 'план.txt'})
+            assert not result.is_error
+            result = await client.call_tool('get_topic_plan', {'project': 'test', 'topic': 'code'})
+            assert json.loads(result_text(result)) == 'план.txt'
+            result = await client.call_tool('search_materials', {'project': 'test', 'query': 'План исследования'})
+            assert not result.is_error and 'план.txt' in result_text(result)
             result = await client.call_tool('set_material_topic', {'project': 'test', 'topic': 'code'})
             assert not result.is_error
             result = await client.call_tool('set_project_plan', {'project': 'test', 'plan': 'new-plan.md'})

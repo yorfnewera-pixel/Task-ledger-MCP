@@ -107,6 +107,19 @@ def save_topic(project: str, topic: str, title: str, description: str) -> str:
 
 
 @server.tool()
+def get_topic_plan(project: str, topic: str) -> str:
+    """Получить явно назначенный план темы или null."""
+    return encode(ledger(project).get_topic_plan(project, topic))
+
+
+@server.tool()
+def set_topic_plan(project: str, topic: str, path: str = '') -> str:
+    """Назначить файл .md или .txt планом темы; пустой путь снимает привязку."""
+    ledger(project).set_topic_plan(project, topic, path)
+    return 'План темы сохранён'
+
+
+@server.tool()
 def set_material_topic(project: str, topic: str) -> str:
     """Назначить тему для материалов проекта, отображаемых на панели."""
     ledger(project).set_material_topic(project, topic)

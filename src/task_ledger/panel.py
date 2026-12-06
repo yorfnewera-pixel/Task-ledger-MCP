@@ -99,7 +99,7 @@ def source_label(project, source):
     parsed = urlsplit(location)
     if parsed.scheme.lower() in ('http', 'https') and parsed.netloc:
         return f'<a href="{e(location)}">{e(source["title"])}</a>'
-    if source['kind'].lower() in ('markdown', 'md'):
+    if source['kind'].lower() in ('markdown', 'md') or (source['kind'].lower() == 'text' and Path(location).suffix.lower() in ('.md', '.txt')):
         try:
             path = _within_root(Path(project['root']).resolve(), location)
             if path.is_file():
