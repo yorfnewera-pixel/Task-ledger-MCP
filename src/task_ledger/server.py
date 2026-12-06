@@ -21,6 +21,8 @@ server = MCPServer(
         'Для чтения начни с list_topic_tasks или get_task_card, если задача уже известна. '
         'Если соответствие неоднозначно, уточни тему перед записью. '
         'Записывай по поручению пользователя или при сдаче порученной работы. '
+        'Для создания темы используй save_topic, для источников и статей — link_source, '
+        'для результатов прогонов — submit; браузер для этих действий не нужен. '
         'Если для поручения нужны соглашения конкретного проекта, ищи их через '
         "list_sources с target='project:<ID>' или через search_sources."
     ),
@@ -95,6 +97,42 @@ def get_context(project: str, topic: str | None = None) -> str:
 def list_topics(project: str) -> str:
     """Получить карту тем проекта; начните с неё, если известен только проект."""
     return encode(ledger(project).list_topics(project))
+
+
+@server.tool()
+def save_topic(project: str, topic: str, title: str, description: str) -> str:
+    """Создать тему или обновить название и описание существующей темы."""
+    ledger(project).save_topic(project, topic, title, description)
+    return 'Тема сохранена'
+
+
+@server.tool()
+def set_material_topic(project: str, topic: str) -> str:
+    """Назначить тему для материалов проекта, отображаемых на панели."""
+    ledger(project).set_material_topic(project, topic)
+    return 'Тема материалов назначена'
+
+
+@server.tool()
+def link_topic(project: str, topic: str, kind: str, record: str, version: int | None = None, explanation: str = '') -> str:
+    """Связать заметку или версию результата с темой; для дополнительной темы результата требуется пояснение."""
+    ledger(project).link_topic(project, topic, kind, record, version, explanation)
+    return 'Связь с темой сохранена'
+
+
+@server.tool()
+def set_project_plan(project: str, plan: str) -> str:
+    """Изменить путь к плану проекта с теми же проверками, что и в панели."""
+    from .dashboard import submit_form
+    submit_form(ledger(project), '/plan', {'project': project, 'plan': plan})
+    return 'Путь к плану изменён'
+
+
+@server.tool()
+def use_folder_name(project: str) -> str:
+    """Использовать имя каталога как отображаемое название проекта."""
+    ledger(project).use_folder_name(project)
+    return 'Название проекта обновлено'
 
 
 @server.tool(structured_output=False)

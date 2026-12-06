@@ -35,12 +35,28 @@ def test_stdio_round_trip(tmp_path):
             assert not result.is_error
             result = await client.call_tool('get_context', {'project': 'test'})
             assert result_text(result).splitlines()[0] == f'Каталог проекта: {root}'
-            Ledger(db_path).save_topic('test', 'code', 'Код', 'Поиск по коду')
+            assert {'save_topic', 'set_material_topic', 'link_topic', 'set_project_plan', 'use_folder_name'} <= names
+            result = await client.call_tool('save_topic', {'project': 'test', 'topic': 'code', 'title': 'Код', 'description': 'Поиск по коду'})
+            assert not result.is_error
+            result = await client.call_tool('set_material_topic', {'project': 'test', 'topic': 'code'})
+            assert not result.is_error
+            result = await client.call_tool('set_project_plan', {'project': 'test', 'plan': 'new-plan.md'})
+            assert not result.is_error
+            result = await client.call_tool('save_topic', {'project': 'test', 'topic': 'related', 'title': 'Связанная', 'description': 'Связанные результаты'})
+            assert not result.is_error
             await client.call_tool('register_step', {'project': 'test', 'step': 's', 'title': 'шаг'})
             child = await client.call_tool('register_step', {'project': 'test', 'step': 'nested', 'title': 'подпункт', 'anchor': 'раздел', 'parent_step': 's', 'plan_path': 'подплан.md', 'item_text': 'Нужный пункт'})
             assert not child.is_error
             await client.call_tool('set_task', {'project': 'test', 'step': 's', 'brief': 'сделать', 'criterion': 'готово', 'request_id': 'a', 'task': '1', 'topic': 'code'})
             result = await client.call_tool('submit', {'project': 'test', 'task': '1', 'summary': 'готово' * 2000, 'limitations': '', 'evidence': [], 'request_id': 'b'})
+            assert not result.is_error
+            result = await client.call_tool('link_topic', {'project': 'test', 'topic': 'missing', 'kind': 'submission', 'record': '1', 'version': 1})
+            assert result.is_error
+            result = await client.call_tool('link_topic', {'project': 'test', 'topic': 'related', 'kind': 'submission', 'record': '1', 'version': 1, 'explanation': 'Уточняет результат'})
+            assert not result.is_error
+            result = await client.call_tool('link_source', {'project': 'test', 'target': 'task:1', 'source': 'paper', 'title': 'Статья', 'kind': 'url', 'location': 'https://example.com/paper', 'locator': '', 'purpose': 'Источник', 'request_id': 'paper-1'})
+            assert not result.is_error
+            result = await client.call_tool('use_folder_name', {'project': 'test'})
             assert not result.is_error
         async with Client(params) as client:
             for args in ({'project': 'test'}, {'project': 'test', 'topic': 'code'}):
