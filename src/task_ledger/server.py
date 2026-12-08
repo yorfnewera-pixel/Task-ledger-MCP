@@ -31,6 +31,12 @@ server = MCPServer(
         'с общим условием возврата к ним. После замера при необходимости переставь пункты; '
         'детализируй проверку, когда выбран подход. В плане сохрани основание выбора и ссылку '
         'на результат. Указатель set_current_step относится ко всему проекту. '
+        'Короткие технические требования оставляй в рабочем плане. Когда одинаковые требования '
+        'к корректности, формату или совместимости нужны нескольким задачам, веди отдельный '
+        'технический контракт темы. Проверь ссылки плана и list_sources с target=topic:<ID>. '
+        'Используй существующий контракт; для нового по умолчанию выбери technical_contract.md '
+        'в каталоге темы. Добавь в план ссылку на контракт и зарегистрируй его через link_source '
+        'с target=topic:<ID>. Порядок работ и текущие проверки веди в плане. '
         'Для чтения начни с list_topic_tasks или get_task_card, если задача уже известна. '
         'Для создания темы используй save_topic, для источников и статей — link_source, '
         'для результатов прогонов — submit; браузер для этих действий не нужен. '
@@ -252,7 +258,7 @@ def set_current_step(project: str, step: str, reason: str, request_id: str) -> s
 
 @server.tool()
 def link_source(project: str, target: str, source: str, locator: str, purpose: str, request_id: str, title: str = '', kind: str = '', location: str = '', revision: str = '', description: str = '', is_report: bool | None = None) -> str:
-    """Зарегистрировать источник и связать его конкретный раздел с объектом."""
+    """Зарегистрировать источник и связать его раздел с объектом. Для всей темы используй target=topic:<ID>."""
     return encode(ledger(project).link_source(project, target, source, title, kind, location, locator, purpose, request_id, revision, description, is_report))
 
 

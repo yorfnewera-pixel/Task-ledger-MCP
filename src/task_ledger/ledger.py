@@ -551,8 +551,8 @@ class Ledger:
                 raise ValueError('Укажите тип объекта и его ID через двоеточие')
             if target_kind == 'project':
                 found = target_id == project and db.execute('SELECT 1 FROM projects WHERE id=?', (project,)).fetchone()
-            elif target_kind in ('step', 'task', 'review'):
-                table = {'step': 'steps', 'task': 'tasks', 'review': 'reviews'}[target_kind]
+            elif target_kind in ('topic', 'step', 'task', 'review'):
+                table = {'topic': 'topics', 'step': 'steps', 'task': 'tasks', 'review': 'reviews'}[target_kind]
                 found = db.execute(f'SELECT 1 FROM {table} WHERE project=? AND id=?', (project, target_id)).fetchone()
             elif target_kind == 'submission':
                 task_id, sep, version = target_id.rpartition(':')

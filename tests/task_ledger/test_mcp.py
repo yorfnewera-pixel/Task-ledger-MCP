@@ -30,6 +30,7 @@ def test_stdio_round_trip(tmp_path):
             assert 'только для поиска и чтения' in instructions
             assert 'Тема поиска и тема отдельной записи не становятся темой чата' in instructions
             assert 'уточни её перед записью' in instructions
+            assert 'technical_contract.md' in instructions and 'target=topic:<ID>' in instructions
             assert 'list_topic_tasks' in instructions and 'get_task_card' in instructions
             assert 'list_sources' in instructions and 'project:<ID>' in instructions
             names = {tool.name for tool in (await client.list_tools()).tools}
@@ -48,6 +49,17 @@ def test_stdio_round_trip(tmp_path):
             result = await client.call_tool('get_topic_plan', {'project': 'test', 'topic': 'code'})
             assert json.loads(result_text(result)) == 'план.txt'
             scope = {'project': 'test', 'topic': 'code'}
+            contract = '.task_ledger/themes/code/technical_contract.md'
+            assert not (root / contract).exists()
+            (root / contract).write_text('Общий формат таблиц', encoding='utf-8')
+            binding = dict(project='test', source='contract', title='Контракт', location=contract,
+                           kind='markdown', locator='', purpose='Требования к формату', request_id='contract')
+            assert (await client.call_tool('link_source', dict(binding, target='topic:missing'))).is_error
+            result_text(await client.call_tool('link_source', dict(binding, target='topic:code')))
+            sources = await client.call_tool('list_sources', {'project': 'test', 'target': 'topic:code'})
+            assert json.loads(result_text(sources))['items'][0]['location'] == contract
+            material = await client.call_tool('read_material', dict(project='test', path=contract, start_line=1))
+            assert 'Общий формат таблиц' in result_text(material)
             page = json.loads(result_text(await client.call_tool('read_topic_plan', scope)))
             patch = dict(scope, path=page['path'], revision=page['revision'], before=page['content'],
                          after=page['content'] + '\nТекущий шаг — замер. При недостаточном выигрыше выбрать резерв.')
