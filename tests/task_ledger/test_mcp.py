@@ -27,6 +27,9 @@ def test_stdio_round_trip(tmp_path):
         async with Client(params, mode='legacy') as client:
             instructions = client.session.instructions
             assert instructions and 'list_topics' in instructions
+            assert 'только для поиска и чтения' in instructions
+            assert 'Тема поиска и тема отдельной записи не становятся темой чата' in instructions
+            assert 'уточни её перед записью' in instructions
             assert 'list_topic_tasks' in instructions and 'get_task_card' in instructions
             assert 'list_sources' in instructions and 'project:<ID>' in instructions
             names = {tool.name for tool in (await client.list_tools()).tools}
@@ -44,6 +47,13 @@ def test_stdio_round_trip(tmp_path):
             assert not result.is_error
             result = await client.call_tool('get_topic_plan', {'project': 'test', 'topic': 'code'})
             assert json.loads(result_text(result)) == 'план.txt'
+            scope = {'project': 'test', 'topic': 'code'}
+            page = json.loads(result_text(await client.call_tool('read_topic_plan', scope)))
+            patch = dict(scope, path=page['path'], revision=page['revision'], before=page['content'],
+                         after=page['content'] + '\nТекущий шаг — замер. При недостаточном выигрыше выбрать резерв.')
+            result_text(await client.call_tool('edit_topic_plan', patch))
+            assert (await client.call_tool('edit_topic_plan', patch)).is_error
+            assert 'выбрать резерв' in (root / 'план.txt').read_text(encoding='utf-8')
             result = await client.call_tool('search_materials', {'project': 'test', 'query': 'План исследования'})
             assert not result.is_error and 'план.txt' in result_text(result)
             result = await client.call_tool('set_material_topic', {'project': 'test', 'topic': 'code'})

@@ -115,18 +115,20 @@ def submit_form(ledger, route, values):
         return value
 
     project = values.get('project', '').strip()
-    if isinstance(ledger, ProjectStore) and route not in ('/project', '/folder-name'):
-        ledger = ledger.for_project(project)
     if route == '/project':
         root = required('root')
         project = project or Path(root.rstrip('/\\')).name
         ledger.register_project(project, root, required('plan'))
-    elif route == '/folder-name':
+        return project
+    if route == '/folder-name':
         instance = ledger.for_project(project) if isinstance(ledger, ProjectStore) else ledger
         project = instance.resolve_project(project)
         ledger.use_folder_name(project)
-    elif route == '/topic':
-        ledger.save_topic(project, required('topic'), required('title'), required('description'))
+        return project
+    if isinstance(ledger, ProjectStore):
+        ledger = ledger.for_project(project)
+    if route == '/topic':
+        ledger.save_topic(project, required('topic'), required('title'), required('description'), values.get('plan'))
     elif route == '/material-topic':
         ledger.set_material_topic(project, required('topic'))
     elif route == '/topic-plan':
@@ -206,10 +208,15 @@ def render_topic(ledger, db, project, public_id, topic, owner, project_row, task
         GROUP BY t.id ORDER BY t.rowid
     """, (*scope, project))
     parts = [f'<p>{home}</p><h1>{e(item["title"])}</h1><p>{e(item["description"])}</p>']
-    topic_plan = db.execute('SELECT path FROM topic_plans WHERE project=? AND topic=?', (project, topic)).fetchone()
+    topic_plan = ledger._topic_plan_path(db, project, topic)
     if topic_plan:
         plan_url = '/topic-plan?project=' + quote(project, safe='') + '&topic=' + quote(topic, safe='')
-        parts.append(f'<section><h2>План темы</h2><a href="{e(plan_url)}">{e(topic_plan["path"])}</a></section>')
+        parts.append(f'<section><h2>Рабочий план темы</h2><a href="{e(plan_url)}">{e(topic_plan)}</a></section>')
+    parts.append(f'<details><summary>Указать рабочий план темы</summary><form method="post" action="/topic-plan">'
+                 f'<input type="hidden" name="project" value="{e(project)}"><input type="hidden" name="topic" value="{e(topic)}">'
+                 f'<label>Файл в проекте (.md или .txt) <input name="path" value="{e(topic_plan or "")}"></label>'
+                 '<p>Без пути будет использован имеющийся рабочий план или создан начальный.</p>'
+                 '<button>Сохранить</button></form></details>')
     if owner and owner['topic'] == topic:
         parts.append(render_materials(db, project_row))
     parts.append('<h2>Прогоны</h2><ul class="run-list">')
@@ -286,7 +293,7 @@ def render_project(ledger, project, topic=None, *, task=None):
         topic_links = ''.join(f'<li><a href="/?project={public_id}&amp;topic={quote(t["id"], safe="")}">{e(t["title"])}</a> ({e(t["id"])}): {e(t["description"])}</li>' for t in topics)
         topic_forms = ''.join(f'<details><summary>Изменить описание: {e(t["title"])}</summary><form method="post" action="/topic"><input type="hidden" name="project" value="{e(project)}"><input type="hidden" name="topic" value="{e(t["id"])}"><label>Название <input name="title" value="{e(t["title"])}" required></label><label>Описание <textarea name="description" required>{e(t["description"])}</textarea></label><button>Сохранить</button></form></details>' for t in topics)
         options = ''.join(f'<option value="{e(t["id"])}">{e(t["title"])}</option>' for t in topics)
-        topic_panel = f'<h2>Темы проекта</h2><ul>{topic_links}</ul>{topic_forms}<details><summary>Создать тему</summary><form method="post" action="/topic"><input type="hidden" name="project" value="{e(project)}"><label>ID <input name="topic" required></label><label>Название <input name="title" required></label><label>Описание <textarea name="description" required></textarea></label><button>Сохранить</button></form></details><details><summary>Привязать прежнюю запись</summary><form method="post" action="/topic-link"><input type="hidden" name="project" value="{e(project)}"><label>Тема <select name="topic">{options}</select></label><label>Тип <select name="kind"><option value="submission">Результат</option><option value="note">Заметка</option></select></label><label>ID задачи или заметки <input name="record" required></label><label>Версия результата <input name="version" type="number" min="1"></label><label>Пояснение для дополнительной темы <textarea name="explanation"></textarea></label><button>Привязать</button></form></details>'
+        topic_panel = f'<h2>Темы проекта</h2><ul>{topic_links}</ul>{topic_forms}<details><summary>Создать тему</summary><form method="post" action="/topic"><input type="hidden" name="project" value="{e(project)}"><label>ID <input name="topic" required></label><label>Название <input name="title" required></label><label>Описание <textarea name="description" required></textarea></label><label>Файл рабочего плана (если есть) <input name="plan"></label><button>Сохранить</button></form></details><details><summary>Привязать прежнюю запись</summary><form method="post" action="/topic-link"><input type="hidden" name="project" value="{e(project)}"><label>Тема <select name="topic">{options}</select></label><label>Тип <select name="kind"><option value="submission">Результат</option><option value="note">Заметка</option></select></label><label>ID задачи или заметки <input name="record" required></label><label>Версия результата <input name="version" type="number" min="1"></label><label>Пояснение для дополнительной темы <textarea name="explanation"></textarea></label><button>Привязать</button></form></details>'
         if topics:
             selected = owner['topic'] if owner else None
             choices = ''.join(
@@ -467,6 +474,8 @@ def make_handler(ledger):
                 name = db.execute('SELECT display_name FROM projects WHERE id=?', (project_id,)).fetchone()
                 owner = db.execute('SELECT topic FROM material_topics WHERE project=?', (project_id,)).fetchone()
             location = '/?project=' + quote(name['display_name'] if name else project, safe='')
+            if route == '/topic-plan':
+                location += '&topic=' + quote(values['topic'], safe='')
             if owner and route in ('/plan', '/step', '/source', '/report', '/material-topic'):
                 location += '&topic=' + quote(owner['topic'], safe='')
             self.send_response(303)

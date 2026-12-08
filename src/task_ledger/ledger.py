@@ -351,7 +351,7 @@ class Ledger:
                 raise ValueError('Проект не найден')
             return [dict(row) for row in db.execute('SELECT id,title,description FROM topics WHERE project=? ORDER BY rowid', (project,))]
 
-    def save_topic(self, project, topic, title, description):
+    def save_topic(self, project, topic, title, description, plan=None):
         project = self.resolve_project(project)
         if not all(isinstance(value, str) and value.strip() for value in (topic, title, description)):
             raise ValueError('Укажите идентификатор, название и описание темы')
@@ -360,29 +360,110 @@ class Ledger:
             self._ensure_no_migration(db, project)
             db.execute('INSERT INTO topics VALUES(?,?,?,?) ON CONFLICT(project,id) DO UPDATE SET title=excluded.title,description=excluded.description', (project, topic, title, description))
 
+            self._ensure_topic_plan(db, project, topic, plan)
+
+    @staticmethod
+    def _topic_plan_path(db, project, topic):
+        row = db.execute('SELECT path FROM topic_plans WHERE project=? AND topic=?', (project, topic)).fetchone()
+        if row:
+            return row['path']
+        # Старый тематический план хранился как основной план в каталоге темы.
+        row = db.execute('SELECT p.plan,p.root FROM projects p JOIN material_topics m ON m.project=p.id '
+                         'WHERE p.id=? AND m.topic=?', (project, topic)).fetchone()
+        if row:
+            root = Path(row['root']).resolve()
+            path = (root / row['plan']).resolve()
+            if path.is_relative_to(root / '.task_ledger' / 'themes') and path.suffix.lower() in ('.md', '.txt'):
+                return path.relative_to(root).as_posix()
+        return None
+
     def get_topic_plan(self, project, topic):
         project = self.resolve_project(project)
         with self.connect() as db:
             self._check_topic(db, project, topic)
-            row = db.execute('SELECT path FROM topic_plans WHERE project=? AND topic=?', (project, topic)).fetchone()
-            return row['path'] if row else None
+            return self._topic_plan_path(db, project, topic)
 
-    def set_topic_plan(self, project, topic, path):
-        from .projection import _within_root
+    def _ensure_topic_plan(self, db, project, topic, path):
+        from .projection import _within_root, _atomic_write
+        current = self._topic_plan_path(db, project, topic)
+        root = Path(db.execute('SELECT root FROM projects WHERE id=?', (project,)).fetchone()['root']).resolve()
+        if path or current:
+            plan = _within_root(root, path or current)
+        else:
+            from pathlib import PureWindowsPath
+            folder = topic
+            if not re.fullmatch(r'[a-z0-9_-]{1,80}', topic) or PureWindowsPath(topic).is_reserved():
+                folder = '~' + hashlib.sha256(topic.encode()).hexdigest()
+            plan = _within_root(root, Path('.task_ledger', 'themes', folder, 'Рабочий план.md'))
+            if not plan.exists():
+                item = db.execute('SELECT title,description FROM topics WHERE project=? AND id=?',
+                                  (project, topic)).fetchone()
+                text = (f"# {item['title']}\n\n## Цель\n\n{item['description']}\n\n"
+                        "## Текущий шаг\n\nТребуется уточнить по поручению пользователя.\n\n"
+                        "## На потом\n")
+                _atomic_write(plan, text, expected=None)
+        if plan.suffix.lower() not in ('.md', '.txt') or not plan.is_file():
+            raise ValueError('План должен быть существующим файлом .md или .txt')
+        relative = plan.relative_to(root).as_posix()
+        db.execute('INSERT INTO topic_plans VALUES(?,?,?) ON CONFLICT(project,topic) DO UPDATE SET path=excluded.path',
+                   (project, topic, relative))
+        return relative
+
+    def set_topic_plan(self, project, topic, path=''):
         project = self.resolve_project(project)
         with self.connect() as db:
             db.execute('BEGIN IMMEDIATE')
             self._ensure_no_migration(db, project)
             self._check_topic(db, project, topic)
-            if not path:
-                db.execute('DELETE FROM topic_plans WHERE project=? AND topic=?', (project, topic))
-                return
+            return self._ensure_topic_plan(db, project, topic, path)
+
+    def read_topic_plan(self, project, topic, cursor=0, limit=6000):
+        from .projection import _within_root
+        if cursor < 0 or not 1 <= limit <= 20000:
+            raise ValueError('Укажите неотрицательный курсор и размер части от 1 до 20000.')
+        project = self.resolve_project(project)
+        with self.connect() as db:
+            db.execute('BEGIN')
+            self._check_topic(db, project, topic)
+            path = self._topic_plan_path(db, project, topic)
+            if path is None:
+                return None
+            root = Path(db.execute('SELECT root FROM projects WHERE id=?', (project,)).fetchone()['root']).resolve()
+            data = _within_root(root, path).read_bytes()
+        content = data.decode('utf-8-sig').replace('\r\n', '\n')
+        end = cursor + limit
+        return {'path': path, 'content': content[cursor:end], 'revision': hashlib.sha256(data).hexdigest(),
+                'next_cursor': end if end < len(content) else None}
+
+    def edit_topic_plan(self, project, topic, path, revision, before, after):
+        from .projection import _within_root, _atomic_write
+        project = self.resolve_project(project)
+        with self.connect() as db:
+            db.execute('BEGIN IMMEDIATE')
+            self._ensure_no_migration(db, project)
+            self._check_topic(db, project, topic)
+            if not path or path != self._topic_plan_path(db, project, topic):
+                raise ValueError('Изменилась привязка плана. Снова прочитайте план темы.')
             root = Path(db.execute('SELECT root FROM projects WHERE id=?', (project,)).fetchone()['root']).resolve()
             plan = _within_root(root, path)
-            if plan.suffix.lower() not in ('.md', '.txt') or not plan.is_file():
-                raise ValueError('План должен быть существующим файлом .md или .txt')
-            relative = plan.relative_to(root).as_posix()
-            db.execute('INSERT INTO topic_plans VALUES(?,?,?) ON CONFLICT(project,topic) DO UPDATE SET path=excluded.path', (project, topic, relative))
+            with plan.open(encoding='utf-8', newline='') as file:
+                original = file.read()
+            if hashlib.sha256(original.encode('utf-8')).hexdigest() != revision:
+                raise ValueError('Версия рабочего плана изменилась. Перечитайте раздел перед правкой.')
+            # Поддерживаем текст из read_material и сохраняем окончания строк вокруг правки.
+            fragment = before.replace('\r\n', '\n')
+            if not fragment.strip():
+                raise ValueError('Укажите исходный фрагмент.')
+            pattern = r'\r?\n'.join(re.escape(line) for line in fragment.split('\n'))
+            matches = re.finditer(pattern, original)
+            match = next(matches, None)
+            if not match or next(matches, None):
+                raise ValueError('Исходный фрагмент должен встречаться ровно один раз. Перечитайте план.')
+            newline = '\r\n' if '\r\n' in match.group() or '\r\n' in original else '\n'
+            updated = original[:match.start()] + after.replace('\r\n', '\n').replace('\n', newline) + original[match.end():]
+            if not updated.lstrip('\ufeff').strip():
+                raise ValueError('Рабочий план не может быть пустым.')
+            _atomic_write(plan, updated, expected=original)
 
     def set_material_topic(self, project, topic):
         project = self.resolve_project(project)
@@ -423,6 +504,9 @@ class Ledger:
             p = db.execute('SELECT display_name,root FROM projects WHERE id=?', (project,)).fetchone()
             lines = [f"Каталог проекта: {p['root']}"] if include_root else []
             lines.append(f"Проект: {p['display_name']}; тема: {item['title']} ({topic}) — {item['description']}")
+            plan = self._topic_plan_path(db, project, topic)
+            if plan:
+                lines.append(f"Рабочий план темы: {plan}")
             for task in db.execute('SELECT t.* FROM tasks t JOIN task_topics x ON x.project=t.project AND x.task=t.id WHERE t.project=? AND x.topic=? ORDER BY t.rowid', (project, topic)):
                 assignment = db.execute('SELECT * FROM assignments WHERE project=? AND task=? ORDER BY id DESC LIMIT 1', (project, task['id'])).fetchone()
                 lines.append(f"Задача {task['id']} · шаг {task['step']} · task:{task['id']}")

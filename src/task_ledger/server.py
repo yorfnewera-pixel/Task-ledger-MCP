@@ -17,10 +17,21 @@ server = MCPServer(
     instructions=(
         'Task Ledger хранит задачи, результаты и заметки зарегистрированных проектов. '
         'Найди проект по рабочему каталогу или названию через list_projects. '
+        'Тему работы выбирает пользователь. Пока он не указал тему для чата или конкретной записи, '
+        'используй Task Ledger только для поиска и чтения. Читать можно в любых подходящих темах. '
+        'Тема поиска и тема отдельной записи не становятся темой чата. '
         'Если пользователь назвал тему своими словами, сопоставь её с list_topics и используй точный ID. '
+        'Вноси изменения только по поручению пользователя или при сдаче порученной работы. '
+        'Если для записи тема не указана или неоднозначна, уточни её перед записью. '
+        'Когда пользователь объявил тему работы, '
+        'прочитай read_topic_plan. Если пользователь указал файл, '
+        'назначь его через set_topic_plan. Если привязки нет, вызови set_topic_plan без path. '
+        'Рабочий план веди через edit_topic_plan: зафиксируй цель, текущий шаг темы, конкретные '
+        'инструкции и способ проверки по поручению. Запасные идеи отмечай кратко в конце плана '
+        'с общим условием возврата к ним. После замера при необходимости переставь пункты; '
+        'детализируй проверку, когда выбран подход. В плане сохрани основание выбора и ссылку '
+        'на результат. Указатель set_current_step относится ко всему проекту. '
         'Для чтения начни с list_topic_tasks или get_task_card, если задача уже известна. '
-        'Если соответствие неоднозначно, уточни тему перед записью. '
-        'Записывай по поручению пользователя или при сдаче порученной работы. '
         'Для создания темы используй save_topic, для источников и статей — link_source, '
         'для результатов прогонов — submit; браузер для этих действий не нужен. '
         'Если для поручения нужны соглашения конкретного проекта, ищи их через '
@@ -100,23 +111,38 @@ def list_topics(project: str) -> str:
 
 
 @server.tool()
-def save_topic(project: str, topic: str, title: str, description: str) -> str:
-    """Создать тему или обновить название и описание существующей темы."""
-    ledger(project).save_topic(project, topic, title, description)
+def save_topic(project: str, topic: str, title: str, description: str, plan: str | None = None) -> str:
+    """Создать или обновить тему с рабочим планом. plan — путь к существующему файлу пользователя."""
+    ledger(project).save_topic(project, topic, title, description, plan)
     return 'Тема сохранена'
 
 
 @server.tool()
 def get_topic_plan(project: str, topic: str) -> str:
-    """Получить явно назначенный план темы или null."""
+    """Узнать путь рабочего плана темы без изменений. У старой темы без плана возможен null."""
     return encode(ledger(project).get_topic_plan(project, topic))
 
 
 @server.tool()
 def set_topic_plan(project: str, topic: str, path: str = '') -> str:
-    """Назначить файл .md или .txt планом темы; пустой путь снимает привязку."""
-    ledger(project).set_topic_plan(project, topic, path)
-    return 'План темы сохранён'
+    """Привязать файл .md или .txt. Без пути сохранить имеющийся план или создать начальный."""
+    return ledger(project).set_topic_plan(project, topic, path)
+
+
+@server.tool()
+def read_topic_plan(project: str, topic: str, cursor: int = 0, limit: int = 6000) -> str:
+    """Прочитать рабочий план, путь и версию. Продолжение по next_cursor. Чтение не назначает тему."""
+    return encode(ledger(project).read_topic_plan(project, topic, cursor, limit))
+
+
+@server.tool()
+def edit_topic_plan(project: str, topic: str, path: str, revision: str, before: str, after: str) -> str:
+    """Обновить единственный точный фрагмент рабочего плана. Возьми path, revision и исходный текст
+    из read_topic_plan. Для добавления сохрани исходный фрагмент в after.
+    При несовпадении перечитай раздел и сверь правку с текущим текстом.
+    """
+    ledger(project).edit_topic_plan(project, topic, path, revision, before, after)
+    return 'Рабочий план обновлён'
 
 
 @server.tool()
