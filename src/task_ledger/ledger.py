@@ -29,6 +29,7 @@ class Ledger:
                 CREATE TABLE IF NOT EXISTS reviews(id INTEGER PRIMARY KEY, project TEXT NOT NULL, task TEXT NOT NULL, version INTEGER NOT NULL, verdict TEXT NOT NULL, summary TEXT NOT NULL, evidence TEXT NOT NULL, FOREIGN KEY(project,task,version) REFERENCES submissions(project,task,version));
                 CREATE TABLE IF NOT EXISTS operations(project TEXT NOT NULL, request_id TEXT NOT NULL, payload TEXT NOT NULL, result TEXT NOT NULL, PRIMARY KEY(project,request_id));
                 CREATE TABLE IF NOT EXISTS notes(project TEXT NOT NULL, id TEXT NOT NULL, title TEXT NOT NULL, body TEXT NOT NULL, status TEXT NOT NULL, PRIMARY KEY(project,id), FOREIGN KEY(project) REFERENCES projects(id));
+                CREATE TABLE IF NOT EXISTS required_notes(project TEXT NOT NULL, note TEXT NOT NULL, PRIMARY KEY(project,note), FOREIGN KEY(project,note) REFERENCES notes(project,id));
                 CREATE TABLE IF NOT EXISTS topics(project TEXT NOT NULL, id TEXT NOT NULL, title TEXT NOT NULL, description TEXT NOT NULL, PRIMARY KEY(project,id), FOREIGN KEY(project) REFERENCES projects(id));
                 CREATE TABLE IF NOT EXISTS material_topics(
                     project TEXT PRIMARY KEY, topic TEXT NOT NULL,
@@ -482,13 +483,19 @@ class Ledger:
         with self.connect() as db:
             db.execute('BEGIN')
             self._check_topic(db, project, topic)
+            notes = self._topic_notes(db, project, topic, 'open')
+            required = [dict(row) for row in db.execute('''SELECT n.id, n.title, n.body, n.status FROM notes n
+                JOIN note_topics t ON t.project=n.project AND t.note=n.id
+                JOIN required_notes r ON r.project=n.project AND r.note=n.id
+                WHERE n.project=? AND t.topic=? AND n.status='open' ORDER BY n.id''', (project, topic))]
             from .topic_documents import read
             document = read(db, project, topic, 'plan')
             if document:
                 end = len(document['content']) if limit is None else cursor + limit
                 return {'path': 'document:' + document['id'], 'id': document['id'],
                         'content': document['content'][cursor:end], 'revision': document['revision'],
-                        'next_cursor': end if end < len(document['content']) else None}
+                        'next_cursor': end if end < len(document['content']) else None,
+                        'open_notes': notes, 'required_notes': required}
             path = self._topic_plan_path(db, project, topic)
             if path is None:
                 return None
@@ -497,7 +504,8 @@ class Ledger:
         content = data.decode('utf-8-sig').replace('\r\n', '\n')
         end = len(content) if limit is None else cursor + limit
         return {'path': path, 'content': content[cursor:end], 'revision': hashlib.sha256(data).hexdigest(),
-                'next_cursor': end if end < len(content) else None}
+                'next_cursor': end if end < len(content) else None,
+                'open_notes': notes, 'required_notes': required}
 
     def edit_topic_plan(self, project, topic, path, revision, before, after):
         from .projection import _within_root
@@ -604,7 +612,36 @@ class Ledger:
                 lines.append(f"{label} [{note['id']}]: {note['title']} — {note['body']}")
             return '\n'.join(lines)
 
-    def set_note(self, project, note, title, body, status, request_id, topic=None):
+    def _topic_notes(self, db, project, topic, status=None):
+        query = '''SELECT n.id, n.title, n.status, (r.note IS NOT NULL) AS required FROM notes n
+            JOIN note_topics t ON t.project=n.project AND t.note=n.id
+            LEFT JOIN required_notes r ON r.project=n.project AND r.note=n.id
+            WHERE n.project=? AND t.topic=?'''
+        params = [project, topic]
+        if status is not None:
+            query += ' AND n.status=?'
+            params.append(status)
+        return [dict(row) for row in db.execute(query + ' ORDER BY n.id', params)]
+
+    def list_notes(self, project, topic, status=None):
+        project = self.resolve_project(project)
+        if status is not None and status not in ('open', 'closed', 'info'):
+            raise ValueError('Статус должен быть open, closed или info')
+        with self.connect() as db:
+            self._check_topic(db, project, topic)
+            return self._topic_notes(db, project, topic, status)
+
+    def get_note(self, project, note):
+        project = self.resolve_project(project)
+        with self.connect() as db:
+            row = db.execute('''SELECT n.id, n.title, n.body, n.status, t.topic,
+                (r.note IS NOT NULL) AS required FROM notes n
+                LEFT JOIN note_topics t ON t.project=n.project AND t.note=n.id
+                LEFT JOIN required_notes r ON r.project=n.project AND r.note=n.id
+                WHERE n.project=? AND n.id=?''', (project, note)).fetchone()
+            return dict(row) if row else None
+
+    def set_note(self, project, note, title, body, status, request_id, topic=None, required=None):
         project = self.resolve_project(project)
         if status not in ('open', 'closed', 'info'):
             raise ValueError('Статус должен быть open, closed или info')
@@ -614,9 +651,18 @@ class Ledger:
             db.execute('INSERT INTO notes VALUES(?,?,?,?,?) ON CONFLICT(project,id) DO UPDATE SET title=excluded.title,body=excluded.body,status=excluded.status', (project, note, title, body, status))
             if topic is not None:
                 db.execute('INSERT INTO note_topics VALUES(?,?,?) ON CONFLICT(project,note) DO UPDATE SET topic=excluded.topic', (project, note, topic))
+            if required is not None:
+                if required:
+                    db.execute('INSERT OR IGNORE INTO required_notes VALUES(?,?)', (project, note))
+                else:
+                    db.execute('DELETE FROM required_notes WHERE project=? AND note=?', (project, note))
             return {'note': note, 'status': status}
         payload = ['note', note, title, body, status]
-        return self._write(project, request_id, payload if topic is None else payload + [topic], write)
+        if topic is not None:
+            payload += [topic]
+        if required is not None:
+            payload += [{'required': required}]
+        return self._write(project, request_id, payload, write)
 
     def link_source(self, project, target, source, title, kind, location, locator, purpose, request_id, revision='', description='', is_report=None):
         original_project = project

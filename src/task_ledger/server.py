@@ -25,7 +25,9 @@ server = MCPServer(
         'Вноси изменения только по поручению пользователя или при сдаче порученной работы. '
         'Если для записи тема не указана или неоднозначна, уточни её перед записью. '
         'Когда пользователь объявил тему работы, прочитай read_topic_plan целиком и '
-        'связанный технический контракт, если он есть. Прочитай другие материалы из обязательного '
+        'связанный технический контракт, если он есть. Проверь open_notes и required_notes в ответе плана; '
+        'синхронизируй текущий пункт с изменившимся поручением и оставь ссылку на его ID. '
+        'Полный текст других заметок доступен через get_note. Прочитай другие материалы из обязательного '
         'раздела плана; дополнительные отчёты открывай по необходимости. '
         'Документы темы можно импортировать через import_topic_document; при замене укажи '
         'текущую ревизию. Правки рабочего плана вноси через edit_topic_plan. '
@@ -254,9 +256,21 @@ def disable_markdown(project: str) -> str:
 
 
 @server.tool()
-def set_note(project: str, note: str, title: str, body: str, status: str, request_id: str, topic: str | None = None) -> str:
+def set_note(project: str, note: str, title: str, body: str, status: str, request_id: str, topic: str | None = None, required: bool | None = None) -> str:
     """Зафиксировать открытую или закрытую ветку проекта."""
-    return encode(ledger(project).set_note(project, note, title, body, status, request_id, topic))
+    return encode(ledger(project).set_note(project, note, title, body, status, request_id, topic, required))
+
+
+@server.tool()
+def list_notes(project: str, topic: str, status: str | None = None) -> str:
+    """Оглавление заметок темы без полного текста; status ограничивает статус."""
+    return encode(ledger(project).list_notes(project, topic, status))
+
+
+@server.tool()
+def get_note(project: str, note: str) -> str:
+    """Полный текст заметки по ID, включая статус и привязку к теме."""
+    return encode(ledger(project).get_note(project, note))
 
 
 @server.tool()
