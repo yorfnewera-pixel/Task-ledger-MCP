@@ -2,6 +2,7 @@ import json
 import hashlib
 import sqlite3
 import re
+from io import StringIO
 from pathlib import Path
 
 
@@ -59,6 +60,8 @@ class Ledger:
                 db.execute('ALTER TABLE projects ADD COLUMN display_name TEXT')
             db.execute('UPDATE projects SET display_name=id WHERE display_name IS NULL')
             db.execute('CREATE UNIQUE INDEX IF NOT EXISTS project_display_name ON projects(display_name)')
+            from .topic_documents import initialize
+            initialize(db)
 
     def connect(self):
         db = sqlite3.connect(self.path, timeout=30, factory=ClosingConnection)
@@ -377,36 +380,90 @@ class Ledger:
                 return path.relative_to(root).as_posix()
         return None
 
+    def read_topic_document(self, project, topic, kind):
+        from .topic_documents import read, contract_paths
+        from .projection import _within_root
+        project = self.resolve_project(project)
+        with self.connect() as db:
+            self._check_topic(db, project, topic)
+            document = read(db, project, topic, kind)
+            paths = contract_paths(db, project, topic) if kind == 'contract' else []
+            if document or kind != 'contract':
+                return document
+            if not paths:
+                return None
+            path = next(iter(paths))
+            root = Path(db.execute('SELECT root FROM projects WHERE id=?', (project,)).fetchone()['root']).resolve()
+            data = _within_root(root, path).read_bytes()
+            return {'id': None, 'kind': kind, 'path': path, 'content': data.decode('utf-8-sig'),
+                    'revision': hashlib.sha256(data).hexdigest()}
+
+    def import_topic_document(self, project, topic, kind, content, revision=None):
+        from .topic_documents import read, write, contract_paths
+        from .projection import _within_root
+        project = self.resolve_project(project)
+        with self.connect() as db:
+            db.execute('BEGIN IMMEDIATE')
+            self._ensure_no_migration(db, project)
+            self._check_topic(db, project, topic)
+            candidates = contract_paths(db, project, topic) if kind == 'contract' else []
+            if not read(db, project, topic, kind):
+                path = self._topic_plan_path(db, project, topic) if kind == 'plan' else None
+                if kind == 'contract':
+                    path = candidates[0] if candidates else None
+                if path:
+                    root = Path(db.execute('SELECT root FROM projects WHERE id=?', (project,)).fetchone()['root'])
+                    data = _within_root(root.resolve(), path).read_bytes()
+                    old_content = data.decode('utf-8-sig')
+                    if content != old_content and revision != hashlib.sha256(data).hexdigest():
+                        raise ValueError('Существующий документ отличается: укажите его текущую ревизию')
+                    revision = None
+            return write(db, project, topic, kind, content, revision)
+
     def get_topic_plan(self, project, topic):
         project = self.resolve_project(project)
         with self.connect() as db:
             self._check_topic(db, project, topic)
+            from .topic_documents import read
+            document = read(db, project, topic, 'plan')
+            if document:
+                return 'document:' + document['id']
             return self._topic_plan_path(db, project, topic)
 
     def _ensure_topic_plan(self, db, project, topic, path):
-        from .projection import _within_root, _atomic_write
+        from .projection import _within_root
+        from .topic_documents import read, write
+        document = read(db, project, topic, 'plan')
+        if document:
+            if path and path != 'document:' + document['id']:
+                raise ValueError('План хранится в базе. Используйте импорт с проверкой ревизии.')
+            return 'document:' + document['id']
         current = self._topic_plan_path(db, project, topic)
         root = Path(db.execute('SELECT root FROM projects WHERE id=?', (project,)).fetchone()['root']).resolve()
+        if current and path and path != current:
+            raise ValueError('План уже привязан. Используйте импорт с проверкой ревизии.')
         if path or current:
             plan = _within_root(root, path or current)
         else:
-            from pathlib import PureWindowsPath
-            folder = topic
-            if not re.fullmatch(r'[a-z0-9_-]{1,80}', topic) or PureWindowsPath(topic).is_reserved():
-                folder = '~' + hashlib.sha256(topic.encode()).hexdigest()
-            plan = _within_root(root, Path('.task_ledger', 'themes', folder, 'Рабочий план.md'))
-            if not plan.exists():
-                item = db.execute('SELECT title,description FROM topics WHERE project=? AND id=?',
-                                  (project, topic)).fetchone()
-                text = (f"# {item['title']}\n\n## Цель\n\n{item['description']}\n\n"
-                        "## Текущий шаг\n\nТребуется уточнить по поручению пользователя.\n\n"
-                        "## На потом\n")
-                _atomic_write(plan, text, expected=None)
+            item = db.execute('SELECT title,description FROM topics WHERE project=? AND id=?',
+                              (project, topic)).fetchone()
+            text = (f"# {item['title']}\n\n## Цель\n\n{item['description']}\n\n"
+                    "## Прочитать обязательно\n\nЭтот план и технический контракт темы, если он задан "
+                    "(read_topic_document, вид contract).\n\n## План работы\n\n"
+                    "1. **Текущий шаг.** Уточнить по поручению пользователя.\n\n"
+                    "Записывайте согласованные завершённые и будущие этапы, основания решений и проверки. "
+                    "При смене шага сохраняйте весь маршрут и оставляйте одну отметку текущего шага.\n\n"
+                    "## По необходимости\n")
+            document = write(db, project, topic, 'plan', text)
+            return 'document:' + document['id']
         if plan.suffix.lower() not in ('.md', '.txt') or not plan.is_file():
             raise ValueError('План должен быть существующим файлом .md или .txt')
         relative = plan.relative_to(root).as_posix()
         db.execute('INSERT INTO topic_plans VALUES(?,?,?) ON CONFLICT(project,topic) DO UPDATE SET path=excluded.path',
                    (project, topic, relative))
+        if not current:
+            document = write(db, project, topic, 'plan', plan.read_bytes().decode('utf-8-sig'))
+            return 'document:' + document['id']
         return relative
 
     def set_topic_plan(self, project, topic, path=''):
@@ -417,38 +474,57 @@ class Ledger:
             self._check_topic(db, project, topic)
             return self._ensure_topic_plan(db, project, topic, path)
 
-    def read_topic_plan(self, project, topic, cursor=0, limit=6000):
+    def read_topic_plan(self, project, topic, cursor=0, limit=None):
         from .projection import _within_root
-        if cursor < 0 or not 1 <= limit <= 20000:
+        if cursor < 0 or (limit is not None and not 1 <= limit <= 20000):
             raise ValueError('Укажите неотрицательный курсор и размер части от 1 до 20000.')
         project = self.resolve_project(project)
         with self.connect() as db:
             db.execute('BEGIN')
             self._check_topic(db, project, topic)
+            from .topic_documents import read
+            document = read(db, project, topic, 'plan')
+            if document:
+                end = len(document['content']) if limit is None else cursor + limit
+                return {'path': 'document:' + document['id'], 'id': document['id'],
+                        'content': document['content'][cursor:end], 'revision': document['revision'],
+                        'next_cursor': end if end < len(document['content']) else None}
             path = self._topic_plan_path(db, project, topic)
             if path is None:
                 return None
             root = Path(db.execute('SELECT root FROM projects WHERE id=?', (project,)).fetchone()['root']).resolve()
             data = _within_root(root, path).read_bytes()
         content = data.decode('utf-8-sig').replace('\r\n', '\n')
-        end = cursor + limit
+        end = len(content) if limit is None else cursor + limit
         return {'path': path, 'content': content[cursor:end], 'revision': hashlib.sha256(data).hexdigest(),
                 'next_cursor': end if end < len(content) else None}
 
     def edit_topic_plan(self, project, topic, path, revision, before, after):
-        from .projection import _within_root, _atomic_write
+        from .projection import _within_root
         project = self.resolve_project(project)
         with self.connect() as db:
             db.execute('BEGIN IMMEDIATE')
             self._ensure_no_migration(db, project)
             self._check_topic(db, project, topic)
+            from .topic_documents import read, write
+            document = read(db, project, topic, 'plan')
+            if document:
+                if path != 'document:' + document['id'] or revision != document['revision']:
+                    raise ValueError('Версия рабочего плана изменилась. Перечитайте план перед правкой.')
+                if not before.strip() or document['content'].count(before) != 1:
+                    raise ValueError('Исходный фрагмент должен встречаться ровно один раз. Перечитайте план.')
+                write(db, project, topic, 'plan', document['content'].replace(before, after, 1), revision)
+                return
             if not path or path != self._topic_plan_path(db, project, topic):
                 raise ValueError('Изменилась привязка плана. Снова прочитайте план темы.')
             root = Path(db.execute('SELECT root FROM projects WHERE id=?', (project,)).fetchone()['root']).resolve()
             plan = _within_root(root, path)
-            with plan.open(encoding='utf-8', newline='') as file:
-                original = file.read()
-            if hashlib.sha256(original.encode('utf-8')).hexdigest() != revision:
+            try:
+                data = plan.read_bytes()
+                original = data.decode('utf-8-sig')
+            except (OSError, UnicodeError) as exc:
+                raise ValueError('Не удалось перенести исходный план в базу; правка не выполнена.') from exc
+            if hashlib.sha256(data).hexdigest() != revision:
                 raise ValueError('Версия рабочего плана изменилась. Перечитайте раздел перед правкой.')
             # Поддерживаем текст из read_material и сохраняем окончания строк вокруг правки.
             fragment = before.replace('\r\n', '\n')
@@ -463,7 +539,7 @@ class Ledger:
             updated = original[:match.start()] + after.replace('\r\n', '\n').replace('\n', newline) + original[match.end():]
             if not updated.lstrip('\ufeff').strip():
                 raise ValueError('Рабочий план не может быть пустым.')
-            _atomic_write(plan, updated, expected=original)
+            write(db, project, topic, 'plan', updated)
 
     def set_material_topic(self, project, topic):
         project = self.resolve_project(project)
@@ -504,7 +580,9 @@ class Ledger:
             p = db.execute('SELECT display_name,root FROM projects WHERE id=?', (project,)).fetchone()
             lines = [f"Каталог проекта: {p['root']}"] if include_root else []
             lines.append(f"Проект: {p['display_name']}; тема: {item['title']} ({topic}) — {item['description']}")
-            plan = self._topic_plan_path(db, project, topic)
+            from .topic_documents import read
+            document = read(db, project, topic, 'plan')
+            plan = 'document:' + document['id'] if document else self._topic_plan_path(db, project, topic)
             if plan:
                 lines.append(f"Рабочий план темы: {plan}")
             for task in db.execute('SELECT t.* FROM tasks t JOIN task_topics x ON x.project=t.project AND x.task=t.id WHERE t.project=? AND x.topic=? ORDER BY t.rowid', (project, topic)):
@@ -626,6 +704,30 @@ class Ledger:
             rows = db.execute('SELECT l.id,l.source,s.title,s.kind,s.location,s.revision,l.locator,l.purpose FROM links l JOIN sources s ON s.project=l.project AND s.id=l.source WHERE l.project=? AND l.target=? AND l.id>? ORDER BY l.id LIMIT 6', (project, target, int(cursor))).fetchall()
             return {'items': [dict(r) for r in rows[:5]], 'next_cursor': rows[4]['id'] if len(rows) > 5 else None}
 
+    def document_materials(self, project):
+        from .topic_documents import contract_paths
+        project = self.resolve_project(project)
+        with self.connect() as db:
+            rows = db.execute('SELECT id,topic,kind,content FROM topic_documents WHERE project=? ORDER BY topic,kind',
+                              (project,)).fetchall()
+            documents = []
+            owners = {}
+            for row in rows:
+                paths = []
+                if row['kind'] == 'plan':
+                    path = self._topic_plan_path(db, project, row['topic'])
+                    if path:
+                        paths.append(path)
+                else:
+                    paths.extend(contract_paths(db, project, row['topic']))
+                for path in paths:
+                    key = path.replace('\\', '/').casefold()
+                    if key in owners and owners[key] != row['id']:
+                        raise ValueError('Один путь связан с несколькими встроенными документами: ' + path)
+                    owners[key] = row['id']
+                documents.append({'path': 'document:' + row['id'], 'content': row['content'], 'aliases': paths})
+            return documents
+
     def material_paths(self, project) -> tuple[Path, list[str]]:
         project = self.resolve_project(project)
         with self.connect() as db:
@@ -686,15 +788,17 @@ class Ledger:
                 result.update({'title': source['title'], 'kind': source['kind'], 'location': source['location'], 'revision': source['revision']})
                 result['availability'] = 'Доступна только ссылка'
                 if source['kind'].lower() in ('markdown', 'md') and row['locator']:
+                    from .materials import document_for_path
+                    document = document_for_path(self.document_materials(project), source['location'])
                     root = Path(source['root']).resolve()
                     path = (root / source['location']).resolve()
-                    if path.is_relative_to(root) and path.is_file():
+                    if document or (path.is_relative_to(root) and path.is_file()):
                         offset = max(0, int(cursor))
                         chunks = []
                         used = 0
                         found = False
                         remaining = offset
-                        with path.open(encoding='utf-8') as stream:
+                        with (StringIO(document['content']) if document else path.open(encoding='utf-8')) as stream:
                             for line in stream:
                                 heading = re.match(r'^#{1,6}\s+(.+?)\s*#*\s*$', line)
                                 if heading:

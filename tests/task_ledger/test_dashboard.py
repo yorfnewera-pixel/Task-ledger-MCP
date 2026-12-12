@@ -18,10 +18,11 @@ def test_topic_plans_and_task_sources(tmp_path):
     ledger.assign('p', '', 's', 'Исследовать', 'Результат', 'a', task='task', topic='research')
     ledger.link_source('p', 'task:task', 'plan', 'План', 'text', 'topic.txt', '', 'Источник', 'source')
     generated = ledger.get_topic_plan('p', 'research')
-    assert 'Поиск' in (tmp_path / generated).read_text(encoding='utf-8')
+    assert 'Поиск' in ledger.read_topic_plan('p', 'research')['content']
     assert generated in render_project(ledger, 'p', 'research')
-    ledger.set_topic_plan('p', 'research', 'topic.txt')
-    assert 'topic.txt' in render_project(ledger, 'p', 'research')
+    initial = ledger.read_topic_plan('p', 'research')
+    ledger.import_topic_document('p', 'research', 'plan', 'Содержимое плана', initial['revision'])
+    assert ledger.read_topic_plan('p', 'research')['content'] == 'Содержимое плана'
     assert 'План проекта' in render_project(ledger, 'p', 'buckets')
     assert '/material?' in render_project(ledger, 'p', 'research', task='task')
     root, paths = ledger.material_paths('p')
@@ -31,10 +32,10 @@ def test_topic_plans_and_task_sources(tmp_path):
     for path in ('../outside.txt', 'missing.txt', 'ledger.db'):
         with pytest.raises(ValueError):
             ledger.set_topic_plan('p', 'research', path)
-    ledger.set_topic_plan('p', 'research', 'other.md')
-    assert ledger.get_topic_plan('p', 'research') == 'other.md'
+    with pytest.raises(ValueError):
+        ledger.set_topic_plan('p', 'research', 'other.md')
     ledger.set_topic_plan('p', 'research', '')
-    assert ledger.get_topic_plan('p', 'research') == 'other.md'
+    assert ledger.get_topic_plan('p', 'research') == generated
     assert (tmp_path / 'other.md').is_file()
 
 
@@ -55,7 +56,8 @@ def test_existing_topic_work_plans(tmp_path):
     initial = store.read_topic_plan('p', 'buckets')
     store.edit_topic_plan('p', 'buckets', path, initial['revision'], 'Проверить группу',
                           'Проверить группу\nПри успехе перейти к сборке')
-    assert document.read_bytes() == b'\xef\xbb\xbf' + 'Цель\r\nПроверить группу\r\nПри успехе перейти к сборке\r\n'.encode()
+    assert document.read_bytes() == b'\xef\xbb\xbf' + 'Цель\r\nПроверить группу\r\n'.encode()
+    assert 'При успехе перейти к сборке' in store.read_topic_plan('p', 'buckets')['content']
     new_path = store.set_topic_plan('p', 'cfr')
     assert new_path != path
     assert store.set_topic_plan('p', 'cfr') == new_path

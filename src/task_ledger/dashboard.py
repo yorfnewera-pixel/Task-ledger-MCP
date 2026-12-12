@@ -6,6 +6,8 @@ from urllib.parse import parse_qs, quote, urlsplit
 from uuid import uuid4, uuid5, NAMESPACE_URL
 from typing import cast
 from pathlib import Path
+from email import policy
+from email.parser import BytesParser
 import re
 import json
 import sqlite3
@@ -133,6 +135,9 @@ def submit_form(ledger, route, values):
         ledger.set_material_topic(project, required('topic'))
     elif route == '/topic-plan':
         ledger.set_topic_plan(project, required('topic'), values.get('path', '').strip())
+    elif route == '/topic-document':
+        ledger.import_topic_document(project, required('topic'), required('kind'),
+                                     values.get('content', ''), values.get('revision') or None)
     elif route == '/topic-link':
         kind = required('kind')
         raw_version = values.get('version', '').strip()
@@ -208,15 +213,32 @@ def render_topic(ledger, db, project, public_id, topic, owner, project_row, task
         GROUP BY t.id ORDER BY t.rowid
     """, (*scope, project))
     parts = [f'<p>{home}</p><h1>{e(item["title"])}</h1><p>{e(item["description"])}</p>']
-    topic_plan = ledger._topic_plan_path(db, project, topic)
+    topic_plan = ledger.get_topic_plan(project, topic)
     if topic_plan:
         plan_url = '/topic-plan?project=' + quote(project, safe='') + '&topic=' + quote(topic, safe='')
         parts.append(f'<section><h2>Рабочий план темы</h2><a href="{e(plan_url)}">{e(topic_plan)}</a></section>')
-    parts.append(f'<details><summary>Указать рабочий план темы</summary><form method="post" action="/topic-plan">'
-                 f'<input type="hidden" name="project" value="{e(project)}"><input type="hidden" name="topic" value="{e(topic)}">'
-                 f'<label>Файл в проекте (.md или .txt) <input name="path" value="{e(topic_plan or "")}"></label>'
-                 '<p>Без пути будет использован имеющийся рабочий план или создан начальный.</p>'
-                 '<button>Сохранить</button></form></details>')
+    if not topic_plan or not topic_plan.startswith('document:'):
+        parts.append(f'<details><summary>Указать рабочий план темы</summary><form method="post" action="/topic-plan">'
+                     f'<input type="hidden" name="project" value="{e(project)}"><input type="hidden" name="topic" value="{e(topic)}">'
+                     f'<label>Файл в проекте (.md или .txt) <input name="path" value="{e(topic_plan or "")}"></label>'
+                     '<p>Без пути будет использован имеющийся рабочий план или создан начальный.</p>'
+                     '<button>Сохранить</button></form></details>')
+    for kind, label in (('plan', 'Рабочий план'), ('contract', 'Технический контракт')):
+        document = ledger.read_topic_document(project, topic, kind)
+        if kind == 'plan' and not document:
+            document = ledger.read_topic_plan(project, topic)
+        revision = document['revision'] if document else ''
+        if kind == 'contract' and document:
+            url = '/topic-document?project=' + quote(project, safe='') + '&topic=' + quote(topic, safe='') + '&kind=contract'
+            parts.append(f'<p><a href="{e(url)}">Технический контракт</a></p>')
+        parts.append(f'<details><summary>Загрузить: {label}</summary>'
+                     '<form method="post" action="/topic-document" enctype="multipart/form-data">'
+                     f'<input type="hidden" name="project" value="{e(project)}">'
+                     f'<input type="hidden" name="topic" value="{e(topic)}">'
+                     f'<input type="hidden" name="kind" value="{kind}">'
+                     f'<input type="hidden" name="revision" value="{e(revision)}">'
+                     '<label>Файл UTF-8 (.md или .txt)<input type="file" name="file" accept=".md,.txt" required></label>'
+                     '<button>Импортировать</button></form></details>')
     if owner and owner['topic'] == topic:
         parts.append(render_materials(db, project_row))
     parts.append('<h2>Прогоны</h2><ul class="run-list">')
@@ -392,15 +414,22 @@ def make_handler(ledger):
                 except (OSError, UnicodeError, ValueError):
                     self.send_error(404)
                     return
+            elif urlsplit(self.path).path == '/topic-document':
+                try:
+                    document = instance.read_topic_document(project, query.get('topic', [''])[0], query.get('kind', [''])[0])
+                    if not document:
+                        raise ValueError('Документ не найден')
+                    body = f'<h1>Документ темы</h1><pre class="material">{e(document["content"])}</pre>'
+                except (ValueError, TypeError):
+                    self.send_error(404)
+                    return
             elif urlsplit(self.path).path == '/topic-plan':
                 try:
                     topic_id = query.get('topic', [''])[0]
-                    plan_path = instance.get_topic_plan(project, topic_id)
-                    if not plan_path:
+                    plan = instance.read_topic_plan(project, topic_id)
+                    if not plan:
                         raise ValueError('План не найден')
-                    with instance.connect() as db:
-                        root = db.execute('SELECT root FROM projects WHERE id=?', (project,)).fetchone()['root']
-                    content = _within_root(Path(root).resolve(), plan_path).read_text(encoding='utf-8')
+                    content = plan['content']
                     body = f'<h1>План темы</h1><pre class="material">{e(content)}</pre>'
                 except (OSError, UnicodeError, ValueError, TypeError):
                     self.send_error(404)
@@ -414,8 +443,13 @@ def make_handler(ledger):
                         source = db.execute('SELECT s.*,p.root FROM sources s JOIN projects p ON p.id=s.project WHERE s.project=? AND s.id=?', (project, source_id)).fetchone()
                     if not source or not (source['kind'].lower() in ('markdown', 'md') or (source['kind'].lower() == 'text' and Path(source['location']).suffix.lower() in ('.md', '.txt'))):
                         raise ValueError('Материал не найден')
-                    path = _within_root(Path(source['root']).resolve(), source['location'])
-                    content = path.read_text(encoding='utf-8')
+                    from .materials import document_for_path
+                    document = document_for_path(instance.document_materials(project), source['location'])
+                    if document:
+                        content = document['content']
+                    else:
+                        path = _within_root(Path(source['root']).resolve(), source['location'])
+                        content = path.read_text(encoding='utf-8')
                     body = f'<h1>{e(source["title"])}</h1><pre class="material">{e(content)}</pre>'
                 except (OSError, UnicodeError, ValueError):
                     self.send_error(404)
@@ -453,17 +487,44 @@ def make_handler(ledger):
             if not self.local_host() or self.headers.get('Origin') != 'http://' + host:
                 self.send_error(403)
                 return
-            if self.headers.get_content_type() != 'application/x-www-form-urlencoded':
+            content_type = self.headers.get_content_type()
+            if content_type not in ('application/x-www-form-urlencoded', 'multipart/form-data'):
                 self.send_error(415)
                 return
             try:
                 length = int(self.headers.get('Content-Length', '0'))
-                if length <= 0 or length > 65536:
-                    raise ValueError('Недопустимый размер формы')
-                data = self.rfile.read(length).decode('utf-8')
-                form = parse_qs(data, keep_blank_values=True, max_num_fields=30)
-                values = {key: val[0] for key, val in form.items()}
                 route = urlsplit(self.path).path
+                maximum = 5_000_000 if route == '/topic-document' and content_type == 'multipart/form-data' else 65536
+                if length <= 0 or length > maximum:
+                    raise ValueError('Недопустимый размер формы')
+                data = self.rfile.read(length)
+                if content_type == 'multipart/form-data':
+                    if route != '/topic-document':
+                        raise ValueError('Неизвестная операция загрузки')
+                    message = BytesParser(policy=policy.default).parsebytes(
+                        ('Content-Type: ' + self.headers['Content-Type'] + '\r\nMIME-Version: 1.0\r\n\r\n').encode('ascii') + data)
+                    if not message.is_multipart():
+                        raise ValueError('Некорректная форма')
+                    values = {}
+                    seen_fields = set()
+                    for part in message.iter_parts():
+                        name = part.get_param('name', header='content-disposition')
+                        if not name or name in seen_fields or name not in ('project', 'topic', 'kind', 'revision', 'file'):
+                            raise ValueError('Некорректные поля формы')
+                        seen_fields.add(name)
+                        payload = part.get_payload(decode=True)
+                        if not isinstance(payload, bytes):
+                            raise ValueError('Некорректное содержимое формы')
+                        if name == 'file':
+                            filename = part.get_filename() or ''
+                            if Path(filename).suffix.lower() not in ('.md', '.txt'):
+                                raise ValueError('Выберите файл .md или .txt')
+                            values['content'] = payload.decode('utf-8-sig')
+                        else:
+                            values[name] = payload.decode('utf-8')
+                else:
+                    form = parse_qs(data.decode('utf-8'), keep_blank_values=True, max_num_fields=30)
+                    values = {key: val[0] for key, val in form.items()}
                 project = submit_form(ledger, route, values)
                 instance = ledger.for_project(project) if isinstance(ledger, ProjectStore) else ledger
             except (ValueError, UnicodeError, RuntimeError, OSError, sqlite3.Error) as exc:
@@ -474,7 +535,7 @@ def make_handler(ledger):
                 name = db.execute('SELECT display_name FROM projects WHERE id=?', (project_id,)).fetchone()
                 owner = db.execute('SELECT topic FROM material_topics WHERE project=?', (project_id,)).fetchone()
             location = '/?project=' + quote(name['display_name'] if name else project, safe='')
-            if route == '/topic-plan':
+            if route in ('/topic-plan', '/topic-document'):
                 location += '&topic=' + quote(values['topic'], safe='')
             if owner and route in ('/plan', '/step', '/source', '/report', '/material-topic'):
                 location += '&topic=' + quote(owner['topic'], safe='')

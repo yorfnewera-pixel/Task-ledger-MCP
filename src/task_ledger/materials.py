@@ -4,6 +4,8 @@ import os
 import re
 from collections.abc import Generator, Iterator
 from contextlib import closing
+from itertools import groupby
+from operator import itemgetter
 from pathlib import Path
 from typing import TextIO
 
@@ -11,8 +13,63 @@ from typing import TextIO
 PAGE_SIZE = 5
 EXCERPT_SIZE = 240
 PREVIEW_LINE_SIZE = 400
-MAX_READ_LINES = 50
 CHUNK_SIZE = 64 * 1024
+
+
+def document_for_path(documents, path):
+    key = path.replace('\\', '/').casefold()
+    for document in documents:
+        if key == document['path'].casefold() or any(key == alias.replace('\\', '/').casefold() for alias in document['aliases']):
+            return document
+    return None
+
+
+def read_document(document, start_line, line_count, start_offset=None):
+    if start_line < 1 or (line_count is not None and line_count < 1) or (start_offset is not None and start_offset < 0):
+        raise ValueError('Укажите положительный диапазон строк и неотрицательное смещение')
+    lines = document['content'].splitlines()
+    selected = lines[start_line - 1:] if line_count is None else lines[start_line - 1:start_line - 1 + line_count]
+    preview = start_offset is None and line_count is not None
+    items = []
+    for number, line in enumerate(selected, start_line):
+        offset = (start_offset or 0) if number == start_line else 0
+        fragment = line[offset:offset + PREVIEW_LINE_SIZE] if preview else line[offset:]
+        truncated = offset + len(fragment) < len(line)
+        item = {'line': number, 'text': fragment, 'truncated': truncated}
+        if truncated:
+            item['next_offset'] = offset + len(fragment)
+        items.append(item)
+    next_line = start_line + len(selected) if start_line + len(selected) <= len(lines) else None
+    result = {'path': document['path'], 'items': items, 'next_line': next_line}
+    if not preview:
+        result['next_cursor'] = {'start_line': next_line, 'start_offset': 0} if next_line else None
+    return result
+
+
+def search_with_documents(root, locations, documents, query, cursor):
+    query = query.strip()
+    if not query or len(query) > EXCERPT_SIZE or '\n' in query or '\r' in query or cursor < 0:
+        raise ValueError('Укажите одну строку запроса до 240 символов и неотрицательный курсор')
+    aliases = {alias.replace('\\', '/').casefold() for doc in documents for alias in doc['aliases']}
+    locations = [path for path in locations if path.replace('\\', '/').casefold() not in aliases]
+    pattern = re.compile(re.escape(query), re.IGNORECASE)
+    document_items = []
+    count = 0
+    for document in documents:
+        for number, line in enumerate(document['content'].splitlines(), 1):
+            match = pattern.search(line)
+            if match:
+                if cursor <= count < cursor + PAGE_SIZE:
+                    start = max(0, match.start() - min(80, EXCERPT_SIZE - len(match[0])))
+                    document_items.append({'path': document['path'], 'line': number, 'excerpt': line[start:start + EXCERPT_SIZE]})
+                count += 1
+    file_cursor = max(0, cursor - count)
+    files = search(root, locations, query, file_cursor)
+    room = PAGE_SIZE - len(document_items)
+    more = cursor + PAGE_SIZE < count or len(files['items']) > room or bool(files['next_cursor'])
+    return {'items': document_items + files['items'][:room],
+            'next_cursor': cursor + PAGE_SIZE if more else None,
+            'unavailable': files['unavailable'], 'unavailable_count': files['unavailable_count']}
 
 
 def _local_file(root: Path, location: str) -> Path:
@@ -108,11 +165,34 @@ def search(root: Path, locations: list[str], query: str, cursor: int) -> dict:
     }
 
 
-def read(root: Path, locations: list[str], path: str, start_line: int, line_count: int) -> dict:
-    if start_line < 1 or not 1 <= line_count <= MAX_READ_LINES:
-        raise ValueError('Укажите строку от 1 и количество строк от 1 до 50')
+def _line_fragment(parts, offset: int, limit: int | None) -> tuple[str, bool]:
+    pieces = []
+    for _, part in parts:
+        skip = min(offset, len(part))
+        offset -= skip
+        if skip == len(part):
+            continue
+        fragment = part[skip:]
+        if limit is None:
+            pieces.append(fragment)
+            continue
+        pieces.append(fragment[:limit])
+        if len(fragment) > limit:
+            return ''.join(pieces), True
+        limit -= len(fragment)
+    if offset:
+        raise ValueError('Смещение выходит за конец строки')
+    return ''.join(pieces), False
+
+
+def read(root: Path, locations: list[str], path: str, start_line: int, line_count: int | None,
+         start_offset: int | None = None) -> dict:
+    if start_line < 1 or (line_count is not None and line_count < 1):
+        raise ValueError('Начальная строка и количество строк должны быть положительными')
     if Path(path).is_absolute():
         raise ValueError('Укажите относительный путь из результата поиска')
+    if start_offset is not None and start_offset < 0:
+        raise ValueError('Смещение в строке должно быть неотрицательным')
     try:
         file = _local_file(root, path)
         registered = any(_same_file(root, location, file) for location in locations)
@@ -120,19 +200,28 @@ def read(root: Path, locations: list[str], path: str, start_line: int, line_coun
             raise ValueError('Файл не зарегистрирован как материал проекта')
         items = []
         next_line = None
-        previous = 0
+        next_cursor = None
+        preview = start_offset is None and line_count is not None
         with file.open(encoding='utf-8-sig') as stream:
-            for number, part in _line_parts(stream):
-                if number == previous or number < start_line:
+            for number, parts in groupby(_line_parts(stream), key=itemgetter(0)):
+                if number < start_line:
                     continue
                 if len(items) == line_count:
                     next_line = number
+                    next_cursor = {'start_line': number, 'start_offset': 0}
                     break
-                previous = number
-                items.append({'line': number, 'text': part[:PREVIEW_LINE_SIZE], 'truncated': len(part) > PREVIEW_LINE_SIZE})
+                offset = (start_offset or 0) if number == start_line else 0
+                text, truncated = _line_fragment(parts, offset, PREVIEW_LINE_SIZE if preview else None)
+                item = {'line': number, 'text': text, 'truncated': truncated}
+                items.append(item)
+                if truncated:
+                    item['next_offset'] = offset + len(text)
     except (OSError, RuntimeError, UnicodeError) as exc:
         raise ValueError('Файл недоступен для чтения как текст UTF-8') from exc
-    return {'path': file.relative_to(root).as_posix(), 'items': items, 'next_line': next_line}
+    result = {'path': file.relative_to(root).as_posix(), 'items': items, 'next_line': next_line}
+    if not preview:
+        result['next_cursor'] = next_cursor
+    return result
 
 
 def _same_file(root: Path, location: str, file: Path) -> bool:

@@ -8,7 +8,8 @@ from typing import overload
 from mcp.server import MCPServer
 
 from .ledger import Ledger
-from .materials import read as read_project_material, search as search_project_materials
+from .materials import read as read_project_material
+from .materials import document_for_path, read_document, search_with_documents
 from .storage import ProjectStore, registry_path
 
 
@@ -23,20 +24,16 @@ server = MCPServer(
         'Если пользователь назвал тему своими словами, сопоставь её с list_topics и используй точный ID. '
         'Вноси изменения только по поручению пользователя или при сдаче порученной работы. '
         'Если для записи тема не указана или неоднозначна, уточни её перед записью. '
-        'Когда пользователь объявил тему работы, '
-        'прочитай read_topic_plan. Если пользователь указал файл, '
-        'назначь его через set_topic_plan. Если привязки нет, вызови set_topic_plan без path. '
-        'Рабочий план веди через edit_topic_plan: зафиксируй цель, текущий шаг темы, конкретные '
-        'инструкции и способ проверки по поручению. Запасные идеи отмечай кратко в конце плана '
-        'с общим условием возврата к ним. После замера при необходимости переставь пункты; '
-        'детализируй проверку, когда выбран подход. В плане сохрани основание выбора и ссылку '
-        'на результат. Указатель set_current_step относится ко всему проекту. '
-        'Короткие технические требования оставляй в рабочем плане. Когда одинаковые требования '
-        'к корректности, формату или совместимости нужны нескольким задачам, веди отдельный '
-        'технический контракт темы. Проверь ссылки плана и list_sources с target=topic:<ID>. '
-        'Используй существующий контракт; для нового по умолчанию выбери technical_contract.md '
-        'в каталоге темы. Добавь в план ссылку на контракт и зарегистрируй его через link_source '
-        'с target=topic:<ID>. Порядок работ и текущие проверки веди в плане. '
+        'Когда пользователь объявил тему работы, прочитай read_topic_plan целиком и '
+        'связанный технический контракт, если он есть. Прочитай другие материалы из обязательного '
+        'раздела плана; дополнительные отчёты открывай по необходимости. '
+        'Документы темы можно импортировать через import_topic_document; при замене укажи '
+        'текущую ревизию. Правки рабочего плана вноси через edit_topic_plan. '
+        'При смене шага сохраняй цель, завершённые и будущие этапы, основания решений и проверки; '
+        'оставляй одну отметку текущего шага. Не придумывай этапы без поручения. '
+        'Сохраняй завершённые и будущие этапы; при переходе обновляй обязательное чтение. '
+        'Общие устойчивые технические требования выноси в отдельный контракт. '
+        'Указатель set_current_step относится ко всему проекту. '
         'Для чтения начни с list_topic_tasks или get_task_card, если задача уже известна. '
         'Для создания темы используй save_topic, для источников и статей — link_source, '
         'для результатов прогонов — submit; браузер для этих действий не нужен. '
@@ -136,9 +133,21 @@ def set_topic_plan(project: str, topic: str, path: str = '') -> str:
 
 
 @server.tool()
-def read_topic_plan(project: str, topic: str, cursor: int = 0, limit: int = 6000) -> str:
+def read_topic_plan(project: str, topic: str, cursor: int = 0, limit: int | None = None) -> str:
     """Прочитать рабочий план, путь и версию. Продолжение по next_cursor. Чтение не назначает тему."""
     return encode(ledger(project).read_topic_plan(project, topic, cursor, limit))
+
+
+@server.tool()
+def read_topic_document(project: str, topic: str, kind: str) -> str:
+    """Прочитать встроенный документ темы: kind — plan или contract."""
+    return encode(ledger(project).read_topic_document(project, topic, kind))
+
+
+@server.tool()
+def import_topic_document(project: str, topic: str, kind: str, content: str, revision: str | None = None) -> str:
+    """Импортировать текст документа; для замены укажите текущую ревизию."""
+    return encode(ledger(project).import_topic_document(project, topic, kind, content, revision))
 
 
 @server.tool()
@@ -293,19 +302,28 @@ def search_materials(project: str, query: str, cursor: int = 0) -> str:
     Возвращает относительный путь, строку и короткий фрагмент. Для продолжения передай next_cursor
     с тем же запросом. Для чтения диапазона используй read_material.
     """
-    root, locations = ledger(project).material_paths(project)
-    return encode(search_project_materials(root, locations, query, cursor))
+    instance = ledger(project)
+    root, locations = instance.material_paths(project)
+    documents = instance.document_materials(project)
+    return encode(search_with_documents(root, locations, documents, query, cursor))
 
 
 @server.tool()
-def read_material(project: str, path: str, start_line: int, line_count: int = 20) -> str:
+def read_material(project: str, path: str, start_line: int = 1, line_count: int | None = None,
+                  start_offset: int | None = None) -> str:
     """Прочитать строки зарегистрированного материала по относительному пути. Нумерация с 1.
 
-    За один вызов можно прочитать до 50 строк, длинные строки возвращаются с пометкой об обрезке.
-    Если в файле есть продолжение, next_line указывает первую строку следующего диапазона.
+    line_count=null возвращает полные строки до конца файла. Для диапазона полных строк
+    укажи положительный line_count и start_offset=0. Смещение первой строки считается в символах.
+    При числовом line_count без смещения возвращается обзор по 400 символов на строку.
+    next_line листает обзор, next_offset позволяет дочитать строку, next_cursor продолжает полный режим.
     """
-    root, locations = ledger(project).material_paths(project)
-    return encode(read_project_material(root, locations, path, start_line, line_count))
+    instance = ledger(project)
+    document = document_for_path(instance.document_materials(project), path)
+    if document:
+        return encode(read_document(document, start_line, line_count, start_offset))
+    root, locations = instance.material_paths(project)
+    return encode(read_project_material(root, locations, path, start_line, line_count, start_offset))
 
 
 @server.tool(structured_output=False)
