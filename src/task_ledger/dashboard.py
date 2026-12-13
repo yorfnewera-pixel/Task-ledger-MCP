@@ -202,7 +202,8 @@ def render_topic(ledger, db, project, public_id, topic, owner, project_row, task
         source_html = '<h2>Источники</h2><ul>' + ''.join('<li>' + source_label(project_row, source) + '</li>' for source in sources) + '</ul>' if sources else ''
         return (
             f'<nav aria-label="Расположение">{home} / <a href="{topic_url}">{e(item["title"])}</a></nav>'
-            f'<h1>Прогон {e(task_id)}</h1><p>Шаг {e(detail["step"])}</p>'
+            f'<h1>Прогон {e(task_id)}</h1>'
+            + (f'<p>Шаг {e(detail["step"])}</p>' if detail['step'] is not None else '')
             + render_run(project, detail, explanations) + source_html
         )
 
@@ -245,7 +246,8 @@ def render_topic(ledger, db, project, public_id, topic, owner, project_row, task
     for run in runs:
         url = f'{topic_url}&amp;task={quote(run["id"], safe="")}'
         status = f'Результат v{run["version"]}' if run['version'] else 'Результата пока нет'
-        parts.append(f'<li><a href="{url}">{e(run["id"])}</a> · {e(run["step"])} · {status}</li>')
+        step_label = f' · {e(run["step"])}' if run['step'] is not None else ''
+        parts.append(f'<li><a href="{url}">{e(run["id"])}</a>{step_label} · {status}</li>')
     parts.append('</ul>')
     notes = db.execute("""
         SELECT n.* FROM notes n JOIN note_topics x ON x.project=n.project AND x.note=n.id
@@ -338,7 +340,8 @@ def render_project(ledger, project, topic=None, *, task=None):
             parts.append(f'<li>{e(note["title"])}: {e(note["body"])}</li>')
         parts += ['</ul><h2>Актуальное состояние</h2>', f'<pre>{e(ledger.get_context(project))}</pre>', '<h2>История задач</h2>']
         for task in tasks:
-            parts.append(f'<details><summary>Задача {e(task["id"])} · шаг {e(task["step"])}</summary>')
+            step_label = f' · шаг {e(task["step"])}' if task['step'] is not None else ''
+            parts.append(f'<details><summary>Задача {e(task["id"])}{step_label}</summary>')
             for a in db.execute('SELECT * FROM assignments WHERE project=? AND task=? ORDER BY id', (project, task['id'])):
                 parts.append(f'<p>Описание: {e(a["brief"])}; условие завершения: {e(a["criterion"])}</p>')
             for s in db.execute('SELECT * FROM submissions WHERE project=? AND task=? ORDER BY version DESC', (project, task['id'])):

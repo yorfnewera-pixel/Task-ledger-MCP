@@ -6,6 +6,7 @@ from pathlib import Path
 from typing import overload
 
 from mcp.server import MCPServer
+from mcp.server.mcpserver.exceptions import ToolError
 
 from .ledger import Ledger
 from .materials import read as read_project_material
@@ -36,6 +37,7 @@ server = MCPServer(
         'Сохраняй завершённые и будущие этапы; при переходе обновляй обязательное чтение. '
         'Общие устойчивые технические требования выноси в отдельный контракт. '
         'Указатель set_current_step относится ко всему проекту. '
+        'При создании задачи в теме через set_task можно опустить step; при передаче step укажи ID зарегистрированного шага. '
         'Для чтения начни с list_topic_tasks или get_task_card, если задача уже известна. '
         'Для создания темы используй save_topic, для источников и статей — link_source, '
         'для результатов прогонов — submit; браузер для этих действий не нужен. '
@@ -209,9 +211,12 @@ def get_task_card(project: str, task: str, topic: str | None = None, version: in
 
 
 @server.tool()
-def set_task(project: str, step: str, brief: str, criterion: str, request_id: str, task: str | None = None, topic: str | None = None) -> str:
-    """Записать согласованную задачу или уточнить её описание и условие завершения."""
-    return encode(ledger(project).assign(project, '', step, brief, criterion, request_id, task, topic=topic))
+def set_task(project: str, brief: str, criterion: str, request_id: str, step: str | None = None, task: str | None = None, topic: str | None = None) -> str:
+    """Записать задачу. Для задачи в теме step можно опустить; иначе укажите ID зарегистрированного шага."""
+    try:
+        return encode(ledger(project).assign(project, '', step, brief, criterion, request_id, task, topic=topic))
+    except ValueError as exc:
+        raise ToolError(str(exc)) from exc
 
 
 @server.tool()

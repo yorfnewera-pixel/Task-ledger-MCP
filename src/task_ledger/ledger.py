@@ -21,7 +21,7 @@ class Ledger:
             db.executescript('''
                 CREATE TABLE IF NOT EXISTS projects(id TEXT PRIMARY KEY, root TEXT NOT NULL, plan TEXT NOT NULL, current_step TEXT);
                 CREATE TABLE IF NOT EXISTS steps(project TEXT NOT NULL, id TEXT NOT NULL, title TEXT NOT NULL, anchor TEXT NOT NULL DEFAULT '', PRIMARY KEY(project,id), FOREIGN KEY(project) REFERENCES projects(id));
-                CREATE TABLE IF NOT EXISTS tasks(project TEXT NOT NULL, id TEXT NOT NULL, step TEXT NOT NULL, PRIMARY KEY(project,id), FOREIGN KEY(project,step) REFERENCES steps(project,id));
+                CREATE TABLE IF NOT EXISTS tasks(project TEXT NOT NULL, id TEXT NOT NULL, step TEXT, PRIMARY KEY(project,id), FOREIGN KEY(project) REFERENCES projects(id), FOREIGN KEY(project,step) REFERENCES steps(project,id));
                 CREATE TABLE IF NOT EXISTS assignments(id INTEGER PRIMARY KEY, project TEXT NOT NULL, task TEXT NOT NULL, role TEXT NOT NULL, brief TEXT NOT NULL, criterion TEXT NOT NULL, version INTEGER, FOREIGN KEY(project,task) REFERENCES tasks(project,id));
                 CREATE TABLE IF NOT EXISTS submissions(project TEXT NOT NULL, task TEXT NOT NULL, version INTEGER NOT NULL, summary TEXT NOT NULL, limitations TEXT NOT NULL, evidence TEXT NOT NULL, PRIMARY KEY(project,task,version), FOREIGN KEY(project,task) REFERENCES tasks(project,id));
                 CREATE TABLE IF NOT EXISTS result_links(project TEXT NOT NULL, earlier_task TEXT NOT NULL, earlier_version INTEGER NOT NULL, later_task TEXT NOT NULL, later_version INTEGER NOT NULL, explanation TEXT NOT NULL, PRIMARY KEY(project,earlier_task,earlier_version,later_task,later_version), FOREIGN KEY(project,earlier_task,earlier_version) REFERENCES submissions(project,task,version), FOREIGN KEY(project,later_task,later_version) REFERENCES submissions(project,task,version));
@@ -63,6 +63,20 @@ class Ledger:
             db.execute('CREATE UNIQUE INDEX IF NOT EXISTS project_display_name ON projects(display_name)')
             from .topic_documents import initialize
             initialize(db)
+        self._migrate_tasks()
+
+    def _migrate_tasks(self):
+        with self.connect() as db:
+            db.execute('PRAGMA foreign_keys=OFF')
+            db.execute('BEGIN IMMEDIATE')
+            columns = {row['name']: row for row in db.execute('PRAGMA table_info(tasks)')}
+            if columns['step']['notnull']:
+                db.execute('CREATE TABLE tasks_new(project TEXT NOT NULL, id TEXT NOT NULL, step TEXT, PRIMARY KEY(project,id), FOREIGN KEY(project) REFERENCES projects(id), FOREIGN KEY(project,step) REFERENCES steps(project,id))')
+                db.execute('INSERT INTO tasks_new(rowid,project,id,step) SELECT rowid,project,id,step FROM tasks ORDER BY rowid')
+                db.execute('DROP TABLE tasks')
+                db.execute('ALTER TABLE tasks_new RENAME TO tasks')
+                if db.execute('PRAGMA foreign_key_check').fetchone():
+                    raise ValueError('Миграция задач нарушает ссылки базы данных')
 
     def connect(self):
         db = sqlite3.connect(self.path, timeout=30, factory=ClosingConnection)
@@ -185,9 +199,13 @@ class Ledger:
             if not task_id:
                 task_id = str(db.execute('SELECT COALESCE(MAX(CAST(id AS INTEGER)),0)+1 FROM tasks WHERE project=?', (project,)).fetchone()[0])
             existing = db.execute('SELECT step FROM tasks WHERE project=? AND id=?', (project, task_id)).fetchone()
-            if existing and existing['step'] != step:
+            if step is not None and not db.execute('SELECT 1 FROM steps WHERE project=? AND id=?', (project, step)).fetchone():
+                raise ValueError(f'Шаг «{step}» не зарегистрирован в проекте. Для задачи в теме опустите step или зарегистрируйте шаг через register_step.')
+            if existing and step is not None and existing['step'] != step:
                 raise ValueError('Задание относится к другому шагу')
             if not existing:
+                if step is None and topic is None:
+                    raise ValueError('Для новой задачи укажите тему или зарегистрированный шаг')
                 db.execute('INSERT INTO tasks VALUES(?,?,?)', (project, task_id, step))
             if version is not None and not db.execute('SELECT 1 FROM submissions WHERE project=? AND task=? AND version=?', (project, task_id, version)).fetchone():
                 raise ValueError('Версия сдачи не найдена')
@@ -265,7 +283,8 @@ class Ledger:
             tasks = db.execute('SELECT * FROM tasks WHERE project=? ORDER BY rowid', (project,)).fetchall()
             for task in tasks:
                 task_id = task['id']
-                lines.append(f"Задача {task_id} · шаг {task['step']} · task:{task_id}")
+                step_label = f" · шаг {task['step']}" if task['step'] is not None else ''
+                lines.append(f"Задача {task_id}{step_label} · task:{task_id}")
                 assignment = db.execute('SELECT * FROM assignments WHERE project=? AND task=? ORDER BY id DESC LIMIT 1', (project, task_id)).fetchone()
                 if assignment:
                     lines.append(f"Описание: {assignment['brief']}\nУсловие завершения: {assignment['criterion']}")
@@ -595,7 +614,8 @@ class Ledger:
                 lines.append(f"Рабочий план темы: {plan}")
             for task in db.execute('SELECT t.* FROM tasks t JOIN task_topics x ON x.project=t.project AND x.task=t.id WHERE t.project=? AND x.topic=? ORDER BY t.rowid', (project, topic)):
                 assignment = db.execute('SELECT * FROM assignments WHERE project=? AND task=? ORDER BY id DESC LIMIT 1', (project, task['id'])).fetchone()
-                lines.append(f"Задача {task['id']} · шаг {task['step']} · task:{task['id']}")
+                step_label = f" · шаг {task['step']}" if task['step'] is not None else ''
+                lines.append(f"Задача {task['id']}{step_label} · task:{task['id']}")
                 if assignment:
                     lines.append(f"Описание: {assignment['brief']}\nУсловие завершения: {assignment['criterion']}")
             results = db.execute('SELECT s.*,x.explanation FROM submissions s JOIN submission_topics x ON x.project=s.project AND x.task=s.task AND x.version=s.version WHERE x.project=? AND x.topic=? ORDER BY s.rowid', (project, topic)).fetchall()

@@ -16,6 +16,30 @@ def result_text(result: CallToolResult) -> str:
     return content.text
 
 
+def test_task_without_step_over_stdio(tmp_path):
+    async def run():
+        root = tmp_path / 'project'
+        root.mkdir()
+        env = dict(os.environ, TASK_LEDGER_REGISTRY=str(tmp_path / 'registry.sqlite3'), PYTHONPATH=os.path.abspath('src'))
+        env.pop('TASK_LEDGER_DB', None)
+        params = StdioServerParameters(command=sys.executable, args=['-m', 'task_ledger.server'], env=env)
+        async with Client(params, mode='legacy') as client:
+            await client.call_tool('register_project', {'project': 'p', 'root': str(root), 'plan': 'plan.md'})
+            await client.call_tool('save_topic', {'project': 'p', 'topic': 't', 'title': 'Тема', 'description': 'План'})
+            args = {'project': 'p', 'topic': 't', 'task': 'one', 'brief': 'Работа', 'criterion': 'Готово', 'request_id': 'task-one'}
+            first = result_text(await client.call_tool('set_task', args))
+            assert result_text(await client.call_tool('set_task', args)) == first
+            invalid = await client.call_tool('set_task', {**args, 'task': 'two', 'request_id': 'bad', 'step': 'название'})
+            assert invalid.is_error
+            assert 'не зарегистрирован' in invalid.content[0].text
+            cards = await client.call_tool('list_topic_tasks', {'project': 'p', 'topic': 't'})
+            assert json.loads(result_text(cards))['total'] == 1
+            result_text(await client.call_tool('submit', {'project': 'p', 'task': 'one', 'summary': 'Готово', 'limitations': '', 'evidence': [], 'request_id': 'result'}))
+            card = json.loads(result_text(await client.call_tool('get_task_card', {'project': 'p', 'topic': 't', 'task': 'one'})))
+            assert card['task'] == 'task:one'
+    asyncio.run(run())
+
+
 def test_stdio_round_trip(tmp_path):
     async def run():
         root = tmp_path / 'проект с пробелами'

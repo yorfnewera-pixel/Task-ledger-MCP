@@ -1,6 +1,52 @@
 import pytest
+import sqlite3
+from concurrent.futures import ThreadPoolExecutor
 
 from task_ledger.ledger import Ledger
+
+
+def test_legacy_tasks_migration_preserves_history(tmp_path):
+    path = tmp_path / 'ledger.db'
+    ledger = Ledger(path)
+    ledger.register_project('p', str(tmp_path), 'plan.md')
+    ledger.register_step('p', 's', 'Шаг')
+    ledger.assign('p', '', 's', 'Работа', 'Готово', 'old', task='one')
+    ledger.submit('p', 'one', 'Результат', '', [], 'result')
+    with sqlite3.connect(path) as db:
+        db.execute('PRAGMA foreign_keys=OFF')
+        db.execute('CREATE TABLE old_tasks(project TEXT NOT NULL, id TEXT NOT NULL, step TEXT NOT NULL, PRIMARY KEY(project,id), FOREIGN KEY(project,step) REFERENCES steps(project,id))')
+        db.execute('INSERT INTO old_tasks(rowid,project,id,step) SELECT rowid,project,id,step FROM tasks')
+        db.execute('DROP TABLE tasks')
+        db.execute('ALTER TABLE old_tasks RENAME TO tasks')
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        migrated, _ = list(pool.map(Ledger, [path, path]))
+    assert migrated.assign('p', '', 's', 'Работа', 'Готово', 'old', task='one')['task'] == 'one'
+    assert migrated.get_detail('p', 'task:one')['submissions'][0]['summary'] == 'Результат'
+    with migrated.connect() as db:
+        assert db.execute('PRAGMA foreign_key_check').fetchall() == []
+        assert db.execute('PRAGMA foreign_keys').fetchone()[0] == 1
+        assert db.execute('SELECT rowid FROM tasks WHERE id=?', ('one',)).fetchone()[0] == 1
+    migrated.assign('p', '', None, 'Уточнение', 'Готово', 'update', task='one')
+    assert migrated.get_detail('p', 'task:one')['step'] == 's'
+    with pytest.raises(ValueError):
+        migrated.assign('p', '', None, 'Работа', 'Готово', 'missing', task='two')
+
+
+def test_task_migration_rolls_back_on_invalid_foreign_key(tmp_path):
+    path = tmp_path / 'ledger.db'
+    Ledger(path)
+    with sqlite3.connect(path) as db:
+        db.execute('PRAGMA foreign_keys=OFF')
+        db.execute('CREATE TABLE old_tasks(project TEXT NOT NULL, id TEXT NOT NULL, step TEXT NOT NULL, PRIMARY KEY(project,id), FOREIGN KEY(project,step) REFERENCES steps(project,id))')
+        db.execute("INSERT INTO old_tasks VALUES('missing', 'one', 'missing')")
+        db.execute('DROP TABLE tasks')
+        db.execute('ALTER TABLE old_tasks RENAME TO tasks')
+    with pytest.raises(ValueError, match='нарушает ссылки'):
+        Ledger(path)
+    with sqlite3.connect(path) as db:
+        columns = db.execute('PRAGMA table_info(tasks)').fetchall()
+        assert next(row for row in columns if row[1] == 'step')[3] == 1
+        assert db.execute('SELECT project,id,step FROM tasks').fetchall() == [('missing', 'one', 'missing')]
 
 
 def test_versions_and_project_isolation(tmp_path):
