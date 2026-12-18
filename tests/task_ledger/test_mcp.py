@@ -5,6 +5,7 @@ import sys
 
 from mcp import Client, StdioServerParameters
 from mcp.types import CallToolResult, TextContent
+import pytest
 
 from task_ledger.ledger import Ledger
 
@@ -14,6 +15,68 @@ def result_text(result: CallToolResult) -> str:
     content, = result.content
     assert isinstance(content, TextContent)
     return content.text
+
+
+@pytest.mark.parametrize('shared_database', [False, True])
+def test_research_resumes_after_stdio_restart(tmp_path, shared_database):
+    async def run():
+        root = tmp_path / 'project'
+        root.mkdir()
+        env = dict(os.environ, TASK_LEDGER_REGISTRY=str(tmp_path / 'registry.sqlite3'),
+                   PYTHONPATH=os.path.abspath('src'))
+        env.pop('TASK_LEDGER_DB', None)
+        if shared_database:
+            env['TASK_LEDGER_DB'] = str(tmp_path / 'shared.sqlite3')
+        params = StdioServerParameters(command=sys.executable, args=['-m', 'task_ledger.server'], env=env)
+        scope = {'project': 'p', 'topic': 'final'}
+        formula = r'$p=2\Phi(0.5/(288\sigma))-1$'
+
+        async def call(client, tool, **args):
+            return json.loads(result_text(await client.call_tool(tool, {**scope, **args})))
+
+        async with Client(params, mode='legacy') as client:
+            result_text(await client.call_tool('register_project', {'project': 'p', 'root': str(root), 'plan': 'plan.md'}))
+            result_text(await client.call_tool('save_topic', {
+                **scope, 'title': 'Final', 'description': 'Изменится ли выплата?', 'mode': 'research'}))
+            for entry, kind, body in (
+                ('width', 'hypothesis', f'Гипотеза о монотонности. {formula}'),
+                ('recommendation', 'idea', 'Пример. Увеличить ширину.'),
+                ('payout', 'question', 'Как ширина влияет на выплату?'),
+                ('independent', 'conclusion', 'Независимый вывод.'),
+                ('check', 'counterexample', '120–122, центр 121, D=288. σ=0,05 → 0,10. 0,800597 → 0,756577 нат.'),
+            ):
+                await call(client, 'save_research_entry', entry=entry, kind=kind, title=entry, summary=entry,
+                           body=body, request_id=entry)
+            await call(client, 'link_research_entries', source='recommendation', source_version=1,
+                       target='width', target_version=1, relation='depends_on', request_id='dependency')
+            for variant, basis in [('a', 'recommendation'), ('b', 'independent')]:
+                await call(client, 'save_research_synthesis', variant=variant, title='Пример',
+                           limitations='Эффект на выплату неизвестен', request_id=f'synthesis-{variant}',
+                           questions=[{'entry': 'payout', 'version': 1}],
+                           sections=[{'id': 'width', 'title': 'Ширина', 'body': 'Пример концепции.',
+                                      'foundations': [{'entry': basis, 'version': 1}]}])
+            await call(client, 'link_research_entries', source='check', source_version=1, target='width',
+                       target_version=1, relation='contradicts', request_id='counterexample')
+
+        async with Client(params, mode='legacy') as client:
+            context = await call(client, 'get_research_context')
+            assert context['questions']['items'][0]['entry'] == 'payout'
+            section, = [item for item in context['reviews']['items'] if item['kind'] == 'section']
+            assert section['variant'] == 'a' and section['section'] == 'width'
+            assert section['path'] == [{'entry': 'recommendation', 'version': 1}, {'entry': 'width', 'version': 1}]
+            basis = await call(client, 'read_research_entry', **section['path'][-1])
+            assert formula in basis['content']
+            counterexample = await call(client, 'read_research_entry', **section['cause'])
+            assert '0,800597 → 0,756577' in counterexample['content']
+            await call(client, 'save_research_synthesis', variant='a', title='Уточнение', base_version=1,
+                       limitations='Требуется проверка выплаты', request_id='revision',
+                       sections=[{'id': 'width', 'title': 'Ширина', 'body': 'Проверять исполнительную энтропию.'}],
+                       decisions=[{'section': 'width', 'event': section['event'], 'decision': 'clarify',
+                                   'explanation': 'Условия контрпримера исключают общий вывод.'}])
+            old = await call(client, 'read_research_synthesis', variant='a', version=1, section='width')
+            assert old['foundations']['items'][0]['entry'] == 'recommendation'
+            assert old['content'] == 'Пример концепции.'
+    asyncio.run(run())
 
 
 def test_task_without_step_over_stdio(tmp_path):

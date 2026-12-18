@@ -3,6 +3,56 @@ from task_ledger.ledger import Ledger
 import pytest
 
 
+def test_research_panel_navigation_and_escaping(tmp_path):
+    from http.server import ThreadingHTTPServer
+    from threading import Thread
+    from urllib.request import urlopen
+
+    from task_ledger.dashboard import make_handler
+    from task_ledger.storage import ProjectStore
+
+    store = ProjectStore(tmp_path / 'registry.sqlite3')
+    root = tmp_path / 'project'
+    root.mkdir()
+    store.register_project('p', str(root), 'plan.md')
+    ledger = store.for_project('p')
+    ledger.save_topic('p', 't', 'Исследование ширины', 'Проверить хвосты', mode='research')
+    research = ledger.research
+    text = '\n' + r'$\sigma$ <script>alert(1)</script>'
+    basis = research.save_entry('p', 't', 'basis', 'hypothesis', 'Основание', 'Гипотеза', text, 'basis')
+    research.save_entry('p', 't', 'check', 'counterexample', 'Контрпример', 'Условия', '120–122', 'check')
+    research.save_synthesis('p', 't', 'v', 'Пример', 'Ограничения', [
+        {'id': 'section', 'title': 'Ширина', 'body': 'Проверка', 'foundations': [basis]},
+    ], 'synthesis')
+    research.link_entries('p', 't', 'check', 1, 'basis', 1, 'contradicts', 'objection')
+    ledger.link_source('p', basis['source_target'], 'source', 'Расчёт', 'web', 'https://example.org/',
+                       '§ 2', 'Проверка', 'source')
+
+    with ThreadingHTTPServer(('127.0.0.1', 0), make_handler(store)) as server:
+        thread = Thread(target=server.serve_forever)
+        thread.start()
+        try:
+            def page(path):
+                with urlopen(f'http://127.0.0.1:{server.server_port}{path}', timeout=5) as response:
+                    return response.read().decode()
+
+            assert 'Исследования' in page('/?project=p')
+            root = '/research?project=p&topic=t'
+            context = research.context('p', 't')
+            overview = page(root)
+            assert 'Проверить хвосты' in overview and 'Пересмотр' in overview
+            assert context['reviews']['total'] == 2
+            section = page(root + '&variant=v&version=1&section=section')
+            assert 'Основание' in section and 'check' in section
+            entry = page(root + '&entry=basis&version=1&back_variant=v&back_version=1&back_section=section')
+            assert 'К разделу синтеза' in entry and 'contradicts' in entry and '§ 2' in entry
+            assert r'$\sigma$ &lt;script&gt;' in entry and '<script>' not in entry
+            assert page(root + '&entry=basis&version=1&raw=1') == text
+        finally:
+            server.shutdown()
+            thread.join()
+
+
 def test_topic_plans_and_task_sources(tmp_path):
     from task_ledger.materials import search, read
 

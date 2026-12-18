@@ -2,7 +2,7 @@
 
 from html import escape
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
-from urllib.parse import parse_qs, quote, urlsplit
+from urllib.parse import parse_qs, quote, urlencode, urlsplit
 from uuid import uuid4, uuid5, NAMESPACE_URL
 from typing import cast
 from pathlib import Path
@@ -310,7 +310,11 @@ def render_project(ledger, project, topic=None, *, task=None):
         owner = db.execute('SELECT topic FROM material_topics WHERE project=?', (project,)).fetchone()
         public_id = quote(p['display_name'], safe='')
         if topic:
-            return render_topic(ledger, db, project, public_id, topic, owner, p, task)
+            body = render_topic(ledger, db, project, public_id, topic, owner, p, task)
+            if task is None and db.execute('SELECT 1 FROM research_topics WHERE project=? AND topic=?',
+                                           (project, topic)).fetchone():
+                body += _research_link('Открыть исследование', p['display_name'], topic)
+            return body
         if task is not None:
             raise ValueError('Не указана тема')
         topics = ledger.list_topics(project)
@@ -318,6 +322,11 @@ def render_project(ledger, project, topic=None, *, task=None):
         topic_forms = ''.join(f'<details><summary>Изменить описание: {e(t["title"])}</summary><form method="post" action="/topic"><input type="hidden" name="project" value="{e(project)}"><input type="hidden" name="topic" value="{e(t["id"])}"><label>Название <input name="title" value="{e(t["title"])}" required></label><label>Описание <textarea name="description" required>{e(t["description"])}</textarea></label><button>Сохранить</button></form></details>' for t in topics)
         options = ''.join(f'<option value="{e(t["id"])}">{e(t["title"])}</option>' for t in topics)
         topic_panel = f'<h2>Темы проекта</h2><ul>{topic_links}</ul>{topic_forms}<details><summary>Создать тему</summary><form method="post" action="/topic"><input type="hidden" name="project" value="{e(project)}"><label>ID <input name="topic" required></label><label>Название <input name="title" required></label><label>Описание <textarea name="description" required></textarea></label><label>Файл рабочего плана (если есть) <input name="plan"></label><button>Сохранить</button></form></details><details><summary>Привязать прежнюю запись</summary><form method="post" action="/topic-link"><input type="hidden" name="project" value="{e(project)}"><label>Тема <select name="topic">{options}</select></label><label>Тип <select name="kind"><option value="submission">Результат</option><option value="note">Заметка</option></select></label><label>ID задачи или заметки <input name="record" required></label><label>Версия результата <input name="version" type="number" min="1"></label><label>Пояснение для дополнительной темы <textarea name="explanation"></textarea></label><button>Привязать</button></form></details>'
+        research_links = [
+            _research_link(t['title'], p['display_name'], t['id']) for t in topics if t['mode'] == 'research'
+        ]
+        if research_links:
+            topic_panel = '<h2>Исследования</h2>' + _research_list(research_links) + topic_panel
         if topics:
             selected = owner['topic'] if owner else None
             choices = ''.join(
@@ -381,6 +390,160 @@ def render_index(ledger):
     return '<h1>Проекты</h1><ul>' + ''.join(f'<li><a href="/?project={quote(p["name"], safe="")}">{e(p["name"])}</a></li>' for p in projects) + '</ul><details><summary>Добавить проект</summary><form method="post" action="/project"><label>Корневой каталог <input name="root" required></label><label>Путь к плану <input name="plan" required></label><button>Добавить</button></form></details>'
 
 
+def _research_link(label, project, topic, **params):
+    query = {'project': project, 'topic': topic, **{key: value for key, value in params.items() if value is not None}}
+    return f'<a href="/research?{e(urlencode(query))}">{e(label)}</a>'
+
+
+def _research_list(items, next_link=''):
+    items = list(items)
+    if not items:
+        return '<p>Нет записей.</p>'
+    return '<ul class="run-list">' + ''.join(f'<li>{item}</li>' for item in items) + '</ul>' + next_link
+
+
+def _research_page(items, page, link, **params):
+    items = list(items)
+    cursor = page['next_cursor']
+    if cursor is not None:
+        params['at'] = cursor
+    pagination = f'<p>Всего: {page["total"]}</p>' if 'total' in page else ''
+    if cursor is not None:
+        pagination += '<p>' + link('Следующая страница', **params) + '</p>'
+    return _research_list(items, pagination) if items else f'<p>Нет записей на этой странице.</p>{pagination}'
+
+
+def _research_reviews(page, link, entry_link, reason_link, **params):
+    reasons = {'new_version': 'Новая версия основания', 'contradicts': 'Возражение', 'supersedes': 'Замещающее утверждение'}
+    items = []
+    for row in page['items']:
+        if row['kind'] == 'section':
+            subject = link(f'{row["variant"]} / {row["section"]} · v{row["version"]}', variant=row['variant'],
+                           version=row['version'], section=row['section'])
+        else:
+            subject = entry_link(row)
+        path = ' → '.join(entry_link(node) for node in row['path'])
+        items.append(f'{subject}<br>{path}<br>{reasons[row["reason"]]}: {reason_link(row["cause"])}')
+    return _research_page(items, page, link, **params)
+
+
+def render_research(ledger, project, public_id, topic, params):
+    research = ledger.research
+    entry, variant, section = (params.get(key) for key in ('entry', 'variant', 'section'))
+    version = int(params['version']) if 'version' in params else None
+    offset = int(params.get('at', '0'))
+    cursor = int(params.get('part', '0'))
+    panel = params.get('panel')
+
+    def link(label, **query):
+        return _research_link(label, public_id, topic, **query)
+
+    def entry_link(ref, **query):
+        return link(f'{ref.get("title", ref["entry"])} · v{ref["version"]}', entry=ref['entry'],
+                    version=ref['version'], **query)
+
+    nav = (
+        f'<nav aria-label="Расположение"><a href="/?{e(urlencode({"project": public_id}))}">{e(public_id)}</a>'
+        f' / {link("Исследование")} / <a href="/?{e(urlencode({"project": public_id, "topic": topic}))}">'
+        'Задачи и документы темы</a></nav>'
+    )
+    if entry:
+        selected = research.read_entry(project, topic, entry, version, cursor,
+                                       history_cursor=offset if panel == 'history' else 0)
+        pinned = {'entry': entry, 'version': selected['version']}
+        back = {key: params[key] for key in ('back_variant', 'back_version', 'back_section') if key in params}
+        if 'back_variant' in back:
+            nav += '<p>' + link('К разделу синтеза' if 'back_section' in back else 'К синтезу',
+                                **{key.removeprefix('back_'): value for key, value in back.items()}) + '</p>'
+        graph = research.graph(project, topic, **pinned, cursor=offset if panel == 'graph' else 0)
+        sources = ledger.list_sources(project, selected['source_target'], offset if panel == 'sources' else 0)
+        title = f'<h1>{e(selected["title"])} · v{selected["version"]}</h1>'
+        conditions = f'<p><strong>Условия.</strong> {e(selected["conditions"])}</p>' if selected['conditions'] else ''
+        body = f'<pre class="material"><code>{e(selected["content"])}</code></pre>'
+        if selected['next_cursor'] is not None:
+            body += link('Следующая часть текста', **pinned, **back, part=selected['next_cursor'])
+        link_rows = []
+        for relation in graph['items']:
+            source = entry_link({'entry': relation['source'], 'version': relation['source_version']}, **back)
+            target = entry_link({'entry': relation['target'], 'version': relation['target_version']}, **back)
+            explanation = f' · {e(relation["explanation"])}' if relation['explanation'] else ''
+            link_rows.append(f'{source} → <code>{e(relation["relation"])}</code> → {target}{explanation}')
+        source_rows = []
+        for source in sources['items']:
+            label = e(source['title'])
+            if urlsplit(source['location']).scheme in ('http', 'https'):
+                label = f'<a href="{e(source["location"])}" rel="noreferrer">{label}</a>'
+            elif source['kind'].lower() in ('markdown', 'md', 'text'):
+                href = urlencode({'project': public_id, 'source': source['source']})
+                label = f'<a href="/material?{e(href)}">{label}</a>'
+            source_rows.append(f'{label} · {e(source["locator"])} · {e(source["purpose"])}')
+        history = selected['history']
+        return (nav + title + f'<p>{e(selected["summary"])}</p>' + conditions
+                + link('Открыть исходный Markdown и LaTeX', **pinned, raw=1) + body
+                + '<h2>Связи записи</h2>' + _research_page(link_rows, graph, link, **pinned, **back, panel='graph')
+                + '<h2>Источники</h2>' + _research_page(source_rows, sources, link, **pinned, **back, panel='sources')
+                + '<h2>Версии</h2>' + _research_page((entry_link(ref, **back) for ref in history['items']),
+                                                    history, link, **pinned, **back, panel='history'))
+    if variant:
+        selected = research.read_synthesis(project, topic, variant, version, section, cursor, list_cursor=offset)
+        pinned = {'variant': variant, 'version': selected['version']}
+        body = f'<h1>{e(selected["title"])} · v{selected["version"]}</h1><p>{e(selected["limitations"])}</p>'
+        body += '<h2>Разделы</h2>' + _research_page(
+            (link(row['title'], **pinned, section=row['section']) for row in selected['sections']['items']),
+            selected['sections'], link, **pinned, section=section)
+        if section:
+            body += f'<h2>{e(selected["section_title"])}</h2><pre class="material"><code>{e(selected["content"])}</code></pre>'
+            if selected['next_cursor'] is not None:
+                body += link('Следующая часть текста', **pinned, section=section, part=selected['next_cursor'])
+            back = {'back_variant': variant, 'back_version': selected['version'], 'back_section': section}
+            body += '<h2>Основания</h2>' + _research_page(
+                (entry_link(ref, **back) for ref in selected['foundations']['items']),
+                selected['foundations'], link, **pinned, section=section)
+        else:
+            back = {'back_variant': variant, 'back_version': selected['version']}
+        body += '<h2>Вопросы синтеза</h2>' + _research_page(
+            (entry_link(ref, **back) for ref in selected['questions']['items']), selected['questions'],
+            link, **pinned, section=section)
+        body += '<h2>Пересмотры</h2>' + _research_reviews(
+            selected['reviews'], link, entry_link, lambda ref: entry_link(ref, **back), **pinned, section=section)
+        body += '<h2>Версии</h2>' + _research_page(
+            (link(f'{row["title"]} · v{row["version"]}', variant=variant, version=row['version'])
+             for row in selected['history']['items']), selected['history'], link, **pinned, section=section)
+        return nav + body
+
+    query = params.get('q', '')
+    context = research.context(project, topic, offset if panel == 'context' else 0)
+    matches = research.search(project, topic, query, history=params.get('history') == '1',
+                              cursor=offset if panel == 'search' else 0)
+    form = (
+        '<form method="get" action="/research">'
+        f'<input type="hidden" name="project" value="{e(public_id)}">'
+        f'<input type="hidden" name="topic" value="{e(topic)}">'
+        f'<label>Поиск по записям <input name="q" value="{e(query)}" type="search"></label>'
+        '<label><input type="checkbox" name="history" value="1"'
+        + (' checked' if params.get('history') == '1' else '')
+        + '> Искать в прежних версиях</label><button>Найти</button></form>'
+    )
+    syntheses = context['syntheses']
+    questions = context['questions']
+    limitations = f'<p><strong>Ограничения.</strong> {e(context["limitations"])}</p>' if context['limitations'] else ''
+    return (nav + f'<h1>{e(context["title"])}</h1><p>{e(context["goal"])}</p>' + limitations
+            + '<h2>Варианты синтеза</h2>'
+            + _research_page(
+                (link(f'{row["title"]} ({row["variant"]}) · v{row["version"]}', variant=row['variant'])
+                 + f' <span>{e(row["limitations"])}</span>' for row in syntheses['items']),
+                syntheses, link, panel='context')
+            + '<h2>Открытые вопросы</h2>'
+            + _research_page((entry_link(row) + f' · {e(row["summary"])}' for row in questions['items']),
+                             questions, link, panel='context')
+            + '<h2>Пересмотры</h2>' + _research_reviews(context['reviews'], link, entry_link, entry_link,
+                                                       panel='context')
+            + '<h2>Записи</h2>' + form
+            + _research_page((entry_link(row) + (' (прежняя версия)' if row['historical'] else '')
+                              + f' · {e(row["summary"])}' for row in matches['items']),
+                             matches, link, panel='search', q=query, history=params.get('history')))
+
+
 def make_handler(ledger):
     class Handler(BaseHTTPRequestHandler):
         def local_host(self):
@@ -393,6 +556,7 @@ def make_handler(ledger):
                 return
             query = parse_qs(urlsplit(self.path).query)
             project = query.get('project', [None])[0]
+            public_id = project
             instance = ledger
             if project:
                 try:
@@ -401,7 +565,27 @@ def make_handler(ledger):
                 except ValueError:
                     self.send_error(404)
                     return
-            if urlsplit(self.path).path == '/evidence':
+            if urlsplit(self.path).path == '/research':
+                try:
+                    if not project:
+                        raise ValueError('Проект не найден')
+                    params = {name: values[0] for name, values in query.items()}
+                    topic = params['topic']
+                    if params.get('raw') == '1':
+                        text = instance.research.entry_text(project, topic, params['entry'], int(params['version']))
+                        data = text.encode('utf-8')
+                        self.send_response(200)
+                        self.send_header('Content-Type', 'text/plain; charset=utf-8')
+                        self.send_header('X-Content-Type-Options', 'nosniff')
+                        self.send_header('Content-Length', str(len(data)))
+                        self.end_headers()
+                        self.wfile.write(data)
+                        return
+                    body = render_research(instance, project, public_id, topic, params)
+                except (KeyError, ValueError):
+                    self.send_error(404)
+                    return
+            elif urlsplit(self.path).path == '/evidence':
                 try:
                     if not project:
                         raise ValueError('Проект не найден')

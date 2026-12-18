@@ -25,7 +25,13 @@ server = MCPServer(
         'Если пользователь назвал тему своими словами, сопоставь её с list_topics и используй точный ID. '
         'Вноси изменения только по поручению пользователя или при сдаче порученной работы. '
         'Если для записи тема не указана или неоднозначна, уточни её перед записью. '
-        'Когда пользователь объявил тему работы, прочитай read_topic_plan целиком и '
+        'В теме с mode=research начни с get_research_context. Прочитай нужные обзоры, '
+        'обязательные заметки, поручения и связанный контракт при наличии. '
+        'Веди открытые вопросы и версии обоснований без обязательного текущего шага. '
+        'Прослеживай пересмотры до точной причины и фиксируй объяснение решения. '
+        'На чтении длинного текста передавай полученную версию вместе с next_cursor. '
+        'Переход к разработке согласовывается с пользователем отдельно. '
+        'Когда пользователь объявил обычную тему работы, прочитай read_topic_plan целиком и '
         'связанный технический контракт, если он есть. Проверь open_notes и required_notes в ответе плана; '
         'синхронизируй текущий пункт с изменившимся поручением и оставь ссылку на его ID. '
         'Полный текст других заметок доступен через get_note. Прочитай другие материалы из обязательного '
@@ -118,10 +124,110 @@ def list_topics(project: str) -> str:
 
 
 @server.tool()
-def save_topic(project: str, topic: str, title: str, description: str, plan: str | None = None) -> str:
-    """Создать или обновить тему с рабочим планом. plan — путь к существующему файлу пользователя."""
-    ledger(project).save_topic(project, topic, title, description, plan)
+def save_topic(project: str, topic: str, title: str, description: str, plan: str | None = None,
+               mode: str | None = None, research_limitations: str | None = None) -> str:
+    """Создать или обновить тему. mode=research явно включает исследование; без mode режим сохраняется."""
+    ledger(project).save_topic(project, topic, title, description, plan, mode, research_limitations)
     return 'Тема сохранена'
+
+
+@server.tool()
+def get_research_context(project: str, topic: str, cursor: int = 0, limit: int = 10,
+                         variant: str | None = None) -> str:
+    """Возобновить исследование. Укажите variant для изменений с последней версии этого синтеза."""
+    return encode(ledger(project).research.context(project, topic, cursor, limit, variant))
+
+
+@server.tool()
+def save_research_entry(project: str, topic: str, entry: str, kind: str, title: str, summary: str,
+                        body: str, request_id: str, base_version: int | None = None,
+                        conditions: str | None = None, question_state: str | None = None,
+                        assessment: str | None = None, decisions: list[dict] | None = None,
+                        foundations: list[dict] | None = None) -> str:
+    """Записать Markdown с LaTeX. Для правки передайте base_version.
+
+    kind: question, hypothesis, conclusion, proof, counterexample, idea.
+    question_state: open, resolved, withdrawn. assessment: proposed, supported, disputed, withdrawn.
+    decisions: открытые причины {event, decision, explanation}. Решения: retain, clarify, withdraw.
+    foundations: {entry, version, explanation}. Если поле опущено, прежние зависимости переносятся.
+    """
+    return encode(ledger(project).research.save_entry(
+        project, topic, entry, kind, title, summary, body, request_id, base_version,
+        conditions, question_state, assessment, decisions, foundations))
+
+
+@server.tool()
+def read_research_entry(project: str, topic: str, entry: str, version: int | None = None,
+                        cursor: int = 0, limit: int = 12000, history_cursor: int = 0,
+                        history_limit: int = 20) -> str:
+    """Открыть текст и историю записи. Продолжайте с version и next_cursor.
+
+    source_target передаётся существующим link_source и list_sources, связи читаются через get_research_graph.
+    """
+    return encode(ledger(project).research.read_entry(
+        project, topic, entry, version, cursor, limit, history_cursor, history_limit))
+
+
+@server.tool()
+def link_research_entries(project: str, topic: str, source: str, source_version: int, target: str,
+                          target_version: int, relation: str, request_id: str, explanation: str = '',
+                          replaces: int | None = None) -> str:
+    """Связать версии. depends_on: source использует target.
+
+    Типы: depends_on, supports, contradicts, refines, supersedes, raises.
+    Для исправления связи укажите ID в replaces. Если меняется основание depends_on,
+    сохраните новую версию записи через save_research_entry с полным набором foundations.
+    Добавление основания доступно для актуальной записи до фиксации её в синтезе или исторической цепочке.
+    """
+    return encode(ledger(project).research.link_entries(
+        project, topic, source, source_version, target, target_version, relation, request_id, explanation, replaces))
+
+
+@server.tool()
+def get_research_graph(project: str, topic: str, entry: str, version: int | None = None,
+                       direction: str = 'both', depth: int = 1, relations: list[str] | None = None,
+                       cursor: int = 0, limit: int = 20, history: bool = False) -> str:
+    """Обойти связи от записи. Направления both, incoming и outgoing. history включает заменённые связи."""
+    return encode(ledger(project).research.graph(
+        project, topic, entry, version, direction, depth, relations, cursor, limit, history))
+
+
+@server.tool()
+def search_research(project: str, topic: str, query: str = '', kind: str | None = None,
+                    assessment: str | None = None, question_state: str | None = None,
+                    history: bool = False, cursor: int = 0, limit: int = 20) -> str:
+    """Искать по заголовку, аннотации и Markdown. history включает прежние версии."""
+    return encode(ledger(project).research.search(
+        project, topic, query, kind, assessment, question_state, history, cursor, limit))
+
+
+@server.tool()
+def list_research_questions(project: str, topic: str, state: str | None = 'open',
+                            cursor: int = 0, limit: int = 20) -> str:
+    """Перечислить вопросы. state: open, resolved, withdrawn; null включает все."""
+    return encode(ledger(project).research.questions(project, topic, state, cursor, limit))
+
+
+@server.tool()
+def save_research_synthesis(project: str, topic: str, variant: str, title: str, limitations: str,
+                            sections: list[dict], request_id: str, base_version: int | None = None,
+                            questions: list[dict] | None = None, decisions: list[dict] | None = None) -> str:
+    """Сохранить полную версию варианта с разделами {id, title, body, foundations}.
+
+    foundations и questions содержат точные ссылки {entry, version}. decisions содержит
+    {section, event, decision, explanation}. Решения: retain, clarify, withdraw.
+    """
+    return encode(ledger(project).research.save_synthesis(
+        project, topic, variant, title, limitations, sections, request_id, base_version, questions, decisions))
+
+
+@server.tool()
+def read_research_synthesis(project: str, topic: str, variant: str, version: int | None = None,
+                            section: str | None = None, cursor: int = 0, limit: int = 12000,
+                            list_cursor: int = 0, list_limit: int = 20) -> str:
+    """Открыть оглавление варианта или раздел. Для продолжения текста сохраните section и version."""
+    return encode(ledger(project).research.read_synthesis(
+        project, topic, variant, version, section, cursor, limit, list_cursor, list_limit))
 
 
 @server.tool()

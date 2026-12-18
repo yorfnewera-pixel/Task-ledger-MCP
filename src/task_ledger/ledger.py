@@ -5,6 +5,7 @@ import re
 from io import StringIO
 from pathlib import Path
 
+from . import research
 
 class ClosingConnection(sqlite3.Connection):
     def __exit__(self, exc_type, exc_value, traceback):
@@ -63,7 +64,9 @@ class Ledger:
             db.execute('CREATE UNIQUE INDEX IF NOT EXISTS project_display_name ON projects(display_name)')
             from .topic_documents import initialize
             initialize(db)
+            research.initialize(db)
         self._migrate_tasks()
+        self.research = research.Research(self)
 
     def _migrate_tasks(self):
         with self.connect() as db:
@@ -372,18 +375,32 @@ class Ledger:
         with self.connect() as db:
             if not db.execute('SELECT 1 FROM projects WHERE id=?', (project,)).fetchone():
                 raise ValueError('Проект не найден')
-            return [dict(row) for row in db.execute('SELECT id,title,description FROM topics WHERE project=? ORDER BY rowid', (project,))]
+            return [dict(row) for row in db.execute('''
+                SELECT t.id,t.title,t.description,
+                       CASE WHEN r.topic IS NULL THEN 'regular' ELSE 'research' END AS mode
+                FROM topics t LEFT JOIN research_topics r ON (t.project,t.id)=(r.project,r.topic)
+                WHERE t.project=? ORDER BY t.rowid
+            ''', (project,))]
 
-    def save_topic(self, project, topic, title, description, plan=None):
+    def save_topic(self, project, topic, title, description, plan=None, mode=None, research_limitations=None):
         project = self.resolve_project(project)
         if not all(isinstance(value, str) and value.strip() for value in (topic, title, description)):
             raise ValueError('Укажите идентификатор, название и описание темы')
+        if mode not in (None, 'research'):
+            raise ValueError('Для включения исследования укажите mode=research')
         with self.connect() as db:
             db.execute('BEGIN IMMEDIATE')
             self._ensure_no_migration(db, project)
             db.execute('INSERT INTO topics VALUES(?,?,?,?) ON CONFLICT(project,id) DO UPDATE SET title=excluded.title,description=excluded.description', (project, topic, title, description))
 
             self._ensure_topic_plan(db, project, topic, plan)
+            if mode == 'research':
+                db.execute('INSERT OR IGNORE INTO research_topics(project,topic) VALUES(?,?)', (project, topic))
+            if research_limitations is not None:
+                updated = db.execute('UPDATE research_topics SET limitations=? WHERE project=? AND topic=?',
+                                     (research_limitations, project, topic))
+                if not updated.rowcount:
+                    raise ValueError('Ограничения исследования требуют режима research')
 
     @staticmethod
     def _topic_plan_path(db, project, topic):
@@ -701,6 +718,8 @@ class Ledger:
             elif target_kind == 'submission':
                 task_id, sep, version = target_id.rpartition(':')
                 found = sep and db.execute('SELECT 1 FROM submissions WHERE project=? AND task=? AND version=?', (project, task_id, version)).fetchone()
+            elif target_kind == 'research':
+                found = research.check_source_target(db, project, target)
             else:
                 found = False
             if not found:
@@ -767,8 +786,14 @@ class Ledger:
         if target == 'project:' + original_project:
             target = 'project:' + project
         with self.connect() as db:
+            if target.startswith('research:'):
+                research.check_source_target(db, project, target)
             rows = db.execute('SELECT l.id,l.source,s.title,s.kind,s.location,s.revision,l.locator,l.purpose FROM links l JOIN sources s ON s.project=l.project AND s.id=l.source WHERE l.project=? AND l.target=? AND l.id>? ORDER BY l.id LIMIT 6', (project, target, int(cursor))).fetchall()
-            return {'items': [dict(r) for r in rows[:5]], 'next_cursor': rows[4]['id'] if len(rows) > 5 else None}
+            result = {'items': [dict(r) for r in rows[:5]], 'next_cursor': rows[4]['id'] if len(rows) > 5 else None}
+            if target.startswith('research:'):
+                result['total'] = db.execute('SELECT count(*) FROM links WHERE project=? AND target=?',
+                                             (project, target)).fetchone()[0]
+            return result
 
     def document_materials(self, project):
         from .topic_documents import contract_paths
