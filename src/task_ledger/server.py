@@ -42,7 +42,8 @@ server = MCPServer(
         'оставляй одну отметку текущего шага. Не придумывай этапы без поручения. '
         'Сохраняй завершённые и будущие этапы; при переходе обновляй обязательное чтение. '
         'Общие устойчивые технические требования выноси в отдельный контракт. '
-        'Указатель set_current_step относится ко всему проекту. '
+        'Указатель set_current_step относится к прежнему общему плану проекта. '
+        'Для тематического проекта отмечай текущий пункт в рабочем плане темы. '
         'При создании задачи в теме через set_task можно опустить step; при передаче step укажи ID зарегистрированного шага. '
         'Для чтения начни с list_topic_tasks или get_task_card, если задача уже известна. '
         'Для создания темы используй save_topic, для источников и статей — link_source, '
@@ -81,7 +82,7 @@ def list_projects() -> str:
 
 
 @server.tool()
-def register_project(project: str, root: str, plan: str) -> str:
+def register_project(project: str, root: str, plan: str | None = None) -> str:
     """Зарегистрировать проект и путь к его плану."""
     ledger().register_project(project, root, plan)
     return 'Проект зарегистрирован'
@@ -430,7 +431,14 @@ def search_materials(project: str, query: str, cursor: int = 0) -> str:
     instance = ledger(project)
     root, locations = instance.material_paths(project)
     documents = instance.document_materials(project)
-    return encode(search_with_documents(root, locations, documents, query, cursor))
+    result = search_with_documents(root, locations, documents, query, cursor)
+    if result['items']:
+        from .archive_project_plan import archived_plan_paths
+        archived = archived_plan_paths(instance, instance.resolve_project(project))
+        for item in result['items']:
+            if item['path'].casefold() in archived:
+                item['archived'] = True
+    return encode(result)
 
 
 @server.tool()

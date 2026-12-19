@@ -97,7 +97,7 @@ class Ledger:
             db.execute(f'INSERT INTO {table} SELECT l.id,s.title,l.locator,s.description,l.purpose FROM links l JOIN sources s ON s.project=l.project AND s.id=l.source WHERE l.project=?', (project,))
         return table
 
-    def register_project(self, project, root, plan):
+    def register_project(self, project, root, plan=None):
         name = Path(root.rstrip('/\\')).name
         if not name:
             raise ValueError('Не удалось определить имя папки проекта')
@@ -106,12 +106,12 @@ class Ledger:
             self._ensure_no_migration(db, project)
             row = db.execute('SELECT root,plan FROM projects WHERE id=?', (project,)).fetchone()
             if row:
-                if (row['root'], row['plan']) != (root, plan):
+                if row['root'] != root or (plan is not None and row['plan'] != plan):
                     raise ValueError('Проект уже зарегистрирован с другими параметрами')
             else:
                 if db.execute('SELECT 1 FROM projects WHERE id IN (?,?) OR display_name IN (?,?)', (project, name, project, name)).fetchone():
                     raise ValueError('Имя проекта уже занято')
-                db.execute('INSERT INTO projects(id,root,plan,display_name) VALUES(?,?,?,?)', (project, root, plan, name))
+                db.execute('INSERT INTO projects(id,root,plan,display_name) VALUES(?,?,?,?)', (project, root, plan or '', name))
 
     def resolve_project(self, project):
         with self.connect() as db:
@@ -280,7 +280,9 @@ class Ledger:
             if not p:
                 raise ValueError('Проект не найден')
             lines = [f"Каталог проекта: {p['root']}"] if include_root else []
-            lines.append(f"Проект: {p['display_name']}; шаг: {p['current_step'] or 'не указан'} — {p['title'] or ''}")
+            lines.append(f"Проект: {p['display_name']}")
+            if p['current_step']:
+                lines[-1] += f"; шаг: {p['current_step']} — {p['title'] or ''}"
             for item in db.execute('SELECT id,title,description FROM topics WHERE project=? ORDER BY rowid', (project,)):
                 lines.append(f"Тема {item['id']}: {item['title']} — {item['description']}")
             tasks = db.execute('SELECT * FROM tasks WHERE project=? ORDER BY rowid', (project,)).fetchall()
@@ -410,7 +412,7 @@ class Ledger:
         # Старый тематический план хранился как основной план в каталоге темы.
         row = db.execute('SELECT p.plan,p.root FROM projects p JOIN material_topics m ON m.project=p.id '
                          'WHERE p.id=? AND m.topic=?', (project, topic)).fetchone()
-        if row:
+        if row and row['plan']:
             root = Path(row['root']).resolve()
             path = (root / row['plan']).resolve()
             if path.is_relative_to(root / '.task_ledger' / 'themes') and path.suffix.lower() in ('.md', '.txt'):
@@ -707,37 +709,43 @@ class Ledger:
         if target == 'project:' + original_project:
             target = 'project:' + project
         def write(db):
-            target_kind, separator, target_id = target.partition(':')
-            if not separator:
-                raise ValueError('Укажите тип объекта и его ID через двоеточие')
-            if target_kind == 'project':
-                found = target_id == project and db.execute('SELECT 1 FROM projects WHERE id=?', (project,)).fetchone()
-            elif target_kind in ('topic', 'step', 'task', 'review'):
-                table = {'topic': 'topics', 'step': 'steps', 'task': 'tasks', 'review': 'reviews'}[target_kind]
-                found = db.execute(f'SELECT 1 FROM {table} WHERE project=? AND id=?', (project, target_id)).fetchone()
-            elif target_kind == 'submission':
-                task_id, sep, version = target_id.rpartition(':')
-                found = sep and db.execute('SELECT 1 FROM submissions WHERE project=? AND task=? AND version=?', (project, task_id, version)).fetchone()
-            elif target_kind == 'research':
-                found = research.check_source_target(db, project, target)
-            else:
-                found = False
-            if not found:
-                raise ValueError('Объект связи не найден в проекте')
-            index = self._project_index(db, project)
-            existing = db.execute('SELECT * FROM sources WHERE project=? AND id=?', (project, source)).fetchone()
-            if existing:
-                if any((title, kind, location, revision, description)) and (existing['title'], existing['kind'], existing['location'], existing['revision'], existing['description']) != (title, kind, location, revision, description):
-                    raise ValueError('Метаданные существующего источника отличаются')
-            else:
-                if not title or not kind or not location:
-                    raise ValueError('Для нового источника требуются название, тип и путь или URL')
-                db.execute('INSERT INTO sources(project,id,title,kind,location,revision,description,is_report) VALUES(?,?,?,?,?,?,?,?)', (project, source, title, kind, location, revision, description, int(bool(is_report))))
-            cur = db.execute('INSERT INTO links(project,target,source,locator,purpose) VALUES(?,?,?,?,?)', (project, target, source, locator, purpose))
-            db.execute('INSERT INTO source_index VALUES(?,?,?,?,?,?)', (project, cur.lastrowid, existing['title'] if existing else title, locator, existing['description'] if existing else description, purpose))
-            db.execute(f'INSERT INTO {index} VALUES(?,?,?,?,?)', (cur.lastrowid, existing['title'] if existing else title, locator, existing['description'] if existing else description, purpose))
-            return {'link': cur.lastrowid, 'source': source}
+            return self._link_source(db, project, target, source, title, kind, location, locator,
+                                     purpose, revision, description, is_report)
         return self._write(project, request_id, ['link', target, source, title, kind, location, locator, purpose, revision, description] + ([] if is_report is None else [is_report]), write)
+
+    @staticmethod
+    def _link_source(db, project, target, source, title, kind, location, locator, purpose,
+                     revision, description, is_report=None):
+        target_kind, separator, target_id = target.partition(':')
+        if not separator:
+            raise ValueError('Укажите тип объекта и его ID через двоеточие')
+        if target_kind == 'project':
+            found = target_id == project and db.execute('SELECT 1 FROM projects WHERE id=?', (project,)).fetchone()
+        elif target_kind in ('topic', 'step', 'task', 'review'):
+            table = {'topic': 'topics', 'step': 'steps', 'task': 'tasks', 'review': 'reviews'}[target_kind]
+            found = db.execute(f'SELECT 1 FROM {table} WHERE project=? AND id=?', (project, target_id)).fetchone()
+        elif target_kind == 'submission':
+            task_id, sep, version = target_id.rpartition(':')
+            found = sep and db.execute('SELECT 1 FROM submissions WHERE project=? AND task=? AND version=?', (project, task_id, version)).fetchone()
+        elif target_kind == 'research':
+            found = research.check_source_target(db, project, target)
+        else:
+            found = False
+        if not found:
+            raise ValueError('Объект связи не найден в проекте')
+        index = Ledger._project_index(db, project)
+        existing = db.execute('SELECT * FROM sources WHERE project=? AND id=?', (project, source)).fetchone()
+        if existing:
+            if any((title, kind, location, revision, description)) and (existing['title'], existing['kind'], existing['location'], existing['revision'], existing['description']) != (title, kind, location, revision, description):
+                raise ValueError('Метаданные существующего источника отличаются')
+        else:
+            if not title or not kind or not location:
+                raise ValueError('Для нового источника требуются название, тип и путь или URL')
+            db.execute('INSERT INTO sources(project,id,title,kind,location,revision,description,is_report) VALUES(?,?,?,?,?,?,?,?)', (project, source, title, kind, location, revision, description, int(bool(is_report))))
+        cur = db.execute('INSERT INTO links(project,target,source,locator,purpose) VALUES(?,?,?,?,?)', (project, target, source, locator, purpose))
+        db.execute('INSERT INTO source_index VALUES(?,?,?,?,?,?)', (project, cur.lastrowid, existing['title'] if existing else title, locator, existing['description'] if existing else description, purpose))
+        db.execute(f'INSERT INTO {index} VALUES(?,?,?,?,?)', (cur.lastrowid, existing['title'] if existing else title, locator, existing['description'] if existing else description, purpose))
+        return {'link': cur.lastrowid, 'source': source}
 
     def rebuild_index(self):
         with self.connect() as db:

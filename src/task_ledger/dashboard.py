@@ -120,7 +120,7 @@ def submit_form(ledger, route, values):
     if route == '/project':
         root = required('root')
         project = project or Path(root.rstrip('/\\')).name
-        ledger.register_project(project, root, required('plan'))
+        ledger.register_project(project, root, values.get('plan', '').strip() or None)
         return project
     if route == '/folder-name':
         instance = ledger.for_project(project) if isinstance(ledger, ProjectStore) else ledger
@@ -130,7 +130,8 @@ def submit_form(ledger, route, values):
     if isinstance(ledger, ProjectStore):
         ledger = ledger.for_project(project)
     if route == '/topic':
-        ledger.save_topic(project, required('topic'), required('title'), required('description'), values.get('plan'))
+        ledger.save_topic(project, required('topic'), required('title'), required('description'),
+                          values.get('plan'), mode=values.get('mode') or None)
     elif route == '/material-topic':
         ledger.set_material_topic(project, required('topic'))
     elif route == '/topic-plan':
@@ -242,6 +243,15 @@ def render_topic(ledger, db, project, public_id, topic, owner, project_row, task
                      '<button>Импортировать</button></form></details>')
     if owner and owner['topic'] == topic:
         parts.append(render_materials(db, project_row))
+    else:
+        from .panel import source_label
+        sources = db.execute('''SELECT DISTINCT s.* FROM sources s JOIN links l
+            ON (s.project,s.id)=(l.project,l.source) WHERE s.project=? AND l.target=?
+            ORDER BY s.title,s.id''', (project, 'topic:' + topic)).fetchall()
+        if sources:
+            parts.append('<h2>Источники темы</h2><ul>')
+            parts.extend(f'<li>{source_label(project_row, source)}</li>' for source in sources)
+            parts.append('</ul>')
     parts.append('<h2>Прогоны</h2><ul class="run-list">')
     for run in runs:
         url = f'{topic_url}&amp;task={quote(run["id"], safe="")}'
@@ -301,7 +311,7 @@ def render_run(project, detail, explanations):
     return ''.join(parts)
 
 
-def render_project(ledger, project, topic=None, *, task=None):
+def render_project(ledger, project, topic=None, *, task=None, full=False):
     project = ledger.resolve_project(project)
     with ledger.connect() as db:
         p = db.execute('SELECT * FROM projects WHERE id=?', (project,)).fetchone()
@@ -318,6 +328,19 @@ def render_project(ledger, project, topic=None, *, task=None):
         if task is not None:
             raise ValueError('Не указана тема')
         topics = ledger.list_topics(project)
+        if not full and (topics or not p['plan']):
+            research_heading = '<p>Исследования доступны в списке тем.</p>' if any(item['mode'] == 'research' for item in topics) else ''
+            parts = [f'<h1>{e(p["display_name"])}</h1>', research_heading, '<h2>Темы проекта</h2><ul>']
+            for item in topics:
+                url = f'/?project={public_id}&amp;topic={quote(item["id"], safe="")}'
+                parts.append(f'<li><a href="{url}">{e(item["title"])}</a> — {e(item["description"])}')
+                if item['mode'] == 'research':
+                    parts.append(' · ' + _research_link('Открыть исследование', p['display_name'], item['id']))
+                parts.append('</li>')
+            parts.append('</ul>')
+            parts.append(f'<details><summary>Создать тему</summary><form method="post" action="/topic"><input type="hidden" name="project" value="{e(project)}"><label>ID <input name="topic" required></label><label>Название <input name="title" required></label><label>Описание <textarea name="description" required></textarea></label><label>Вид темы <select name="mode"><option value="">Рабочая</option><option value="research">Исследование</option></select></label><button>Сохранить</button></form></details>')
+            parts.append(f'<p><a href="/?project={public_id}&amp;view=full">Материалы и история проекта</a></p>')
+            return ''.join(parts)
         topic_links = ''.join(f'<li><a href="/?project={public_id}&amp;topic={quote(t["id"], safe="")}">{e(t["title"])}</a> ({e(t["id"])}): {e(t["description"])}</li>' for t in topics)
         topic_forms = ''.join(f'<details><summary>Изменить описание: {e(t["title"])}</summary><form method="post" action="/topic"><input type="hidden" name="project" value="{e(project)}"><input type="hidden" name="topic" value="{e(t["id"])}"><label>Название <input name="title" value="{e(t["title"])}" required></label><label>Описание <textarea name="description" required>{e(t["description"])}</textarea></label><button>Сохранить</button></form></details>' for t in topics)
         options = ''.join(f'<option value="{e(t["id"])}">{e(t["title"])}</option>' for t in topics)
@@ -340,11 +363,13 @@ def render_project(ledger, project, topic=None, *, task=None):
                 f'<label>Тема <select name="topic">{choices}</select></label>'
                 '<button>Сохранить</button></form></details>'
             )
-        if owner:
+        if owner and not full:
             return f'<h1>{e(p["display_name"])}</h1>{topic_panel}'
         tasks = db.execute('SELECT * FROM tasks WHERE project=? ORDER BY rowid DESC', (project,)).fetchall()
         parts = [f'<h1>{e(p["display_name"])}</h1><p>Каталог: {e(p["root"])}</p><form method="post" action="/folder-name"><input type="hidden" name="project" value="{e(project)}"><button>Использовать имя папки</button></form>', topic_panel,
                  '<h2>Открытые ветки</h2><ul>']
+        if full:
+            parts.insert(0, f'<nav><a href="/?project={public_id}">Обзор проекта</a></nav>')
         for note in db.execute("SELECT title,body FROM notes WHERE project=? AND status='open' ORDER BY id", (project,)):
             parts.append(f'<li>{e(note["title"])}: {e(note["body"])}</li>')
         parts += ['</ul><h2>Актуальное состояние</h2>', f'<pre>{e(ledger.get_context(project))}</pre>', '<h2>История задач</h2>']
@@ -363,20 +388,25 @@ def render_project(ledger, project, topic=None, *, task=None):
 
 
 def render_materials(db, p):
-    from .panel import plan_tree, reports
+    from .panel import plan_tree, reports, source_label
 
     project = p["id"]
     steps = db.execute('SELECT * FROM steps WHERE project=? ORDER BY rowid', (project,)).fetchall()
     links = db.execute('SELECT l.*,s.title FROM links l JOIN sources s ON s.project=l.project AND s.id=l.source WHERE l.project=? ORDER BY l.id', (project,)).fetchall()
     sources = db.execute('SELECT * FROM sources WHERE project=? ORDER BY rowid', (project,)).fetchall()
     targets = f'<option value="project:{e(project)}">Весь проект</option>' + ''.join(f'<option value="step:{e(s["id"])}">Шаг {e(s["id"])}: {e(s["title"])}</option>' for s in steps)
-    parts = [f'<p>План: {e(p["plan"])}</p>',
-            render_plan_timeline(p, steps), plan_tree(p, steps), reports(p, sources, links),
+    parts = ([f'<p>План: {e(p["plan"])}</p>', render_plan_timeline(p, steps), plan_tree(p, steps)]
+             if p['plan'] else [])
+    parts += [reports(p, sources, links),
             f'<details><summary>Указать основной план</summary><form method="post" action="/plan"><input type="hidden" name="project" value="{e(project)}"><label>Путь к плану <input name="plan" value="{e(p["plan"])}" required></label><button>Сохранить</button></form></details>',
             f'<details><summary>Добавить исходный материал</summary><form method="post" action="/source"><input type="hidden" name="project" value="{e(project)}"><input type="hidden" name="request_id" value="{uuid4()}"><label>Название <input name="title" required></label><label>Путь к файлу или URL <input name="location" required></label><label>Тип <select name="kind"><option value="markdown">Markdown</option><option value="pdf">PDF</option><option value="url">Веб-страница</option><option value="repository">Репозиторий</option><option value="file">Другой файл</option></select></label><label><input type="checkbox" name="is_report" value="1"> Это отчёт</label><label>Относится к <select name="target">{targets}</select></label><label>Раздел или страница <input name="locator"></label><label>Зачем нужен <input name="purpose"></label><label>Версия или commit <input name="revision"></label><label>Описание <textarea name="description"></textarea></label><button>Добавить</button></form></details>',
             f'<details><summary>Добавить шаг плана</summary><form method="post" action="/step"><input type="hidden" name="project" value="{e(project)}"><label>ID шага <input name="step" required></label><label>Название шага <input name="title" required></label><label>Якорь раздела <input name="anchor"></label><label>ID родительского шага <input name="parent_step"></label><label>Путь к вложенному плану (от каталога проекта) <input name="plan_path"></label><label>Первая строка пункта списка без знака списка <input name="item_text"></label><button>Добавить</button></form></details>']
     parts.append('<h2>Источники</h2><ul>')
-    parts += [f'<li>{e(link["target"])}: {e(link["title"])} — {e(link["locator"])}: {e(link["purpose"])}</li>' for link in links]
+    sources_by_id = {source['id']: source for source in sources}
+    for link in links:
+        source = sources_by_id[link['source']]
+        label = e(source['title']) if source['is_report'] else source_label(p, source)
+        parts.append(f'<li>{e(link["target"])}: {label} — {e(link["locator"])}: {e(link["purpose"])}</li>')
     parts.append('</ul><details><summary>Изменить признак отчёта</summary>')
     for source in sources:
         checked = ' checked' if source['is_report'] else ''
@@ -387,7 +417,7 @@ def render_materials(db, p):
 
 def render_index(ledger):
     projects = ledger.list_projects()
-    return '<h1>Проекты</h1><ul>' + ''.join(f'<li><a href="/?project={quote(p["name"], safe="")}">{e(p["name"])}</a></li>' for p in projects) + '</ul><details><summary>Добавить проект</summary><form method="post" action="/project"><label>Корневой каталог <input name="root" required></label><label>Путь к плану <input name="plan" required></label><button>Добавить</button></form></details>'
+    return '<h1>Проекты</h1><ul>' + ''.join(f'<li><a href="/?project={quote(p["name"], safe="")}">{e(p["name"])}</a></li>' for p in projects) + '</ul><details><summary>Добавить проект</summary><form method="post" action="/project"><label>Корневой каталог <input name="root" required></label><label>Путь к плану (необязательно) <input name="plan"></label><button>Добавить</button></form></details>'
 
 
 def _research_link(label, project, topic, **params):
@@ -645,7 +675,8 @@ def make_handler(ledger):
                 try:
                     if project:
                         body = render_project(instance, project, query.get('topic', [None])[0],
-                                              task=query.get('task', [None])[0])
+                                              task=query.get('task', [None])[0],
+                                              full=query.get('view', [''])[0] == 'full')
                     else:
                         body = render_index(ledger)
                 except ValueError:

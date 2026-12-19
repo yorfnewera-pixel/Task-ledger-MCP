@@ -66,7 +66,7 @@ class ProjectStore:
             raise ValueError('Имя или каталог проекта уже занят')
         return bool(rows)
 
-    def register_project(self, project, root, plan):
+    def register_project(self, project, root, plan=None):
         root = str(Path(root).resolve(strict=True))
         path = project_db(root)
         with self._connect() as db:

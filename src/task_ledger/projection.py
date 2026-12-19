@@ -113,6 +113,8 @@ def reconcile(ledger, project, summary_override=None, dry_run=False):
         row = db.execute('SELECT p.root,p.plan,p.current_step,s.title,s.anchor,s.plan_path,s.item_text,COALESCE(?,x.summary) AS summary FROM projects p JOIN steps s ON s.project=p.id AND s.id=p.current_step LEFT JOIN projections x ON x.project=p.id WHERE p.id=?', (summary_override, project)).fetchone()
         if not row or not row['summary']:
             raise ValueError('Не настроено отображение или не выбран шаг')
+        if not row['plan']:
+            raise ValueError('Для синхронизации Markdown нужен общий план проекта')
         root = Path(row['root']).resolve()
         main_plan = _within_root(root, row['plan'])
         plan_path = _within_root(root, row['plan_path'] or row['plan'])
